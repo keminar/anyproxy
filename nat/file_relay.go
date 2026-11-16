@@ -427,7 +427,7 @@ func (s *fileRelaySession) close(errReason string) {
 // onFileRelayOpen C 侧收到中继请求: 按 email 查 receive.allow 里对应的 uuid, 派生
 // 会话密钥把 msgPipe 包一层 AEAD(见 nat/relay_crypto.go), 再按 Op 分派到收文件
 // (recvFileOver)或被取文件(servePull)——数据从这里开始就是解密后的明文, 谁能解得开
-// 本身就是身份证明, 两条分支都不需要再单独核对身份。不要求开了 directAccept——中继
+// 本身就是身份证明, 两条分支都不需要再单独核对身份。不要求开了 direct.accept——中继
 // 路径不依赖 QUIC 直连那一套, c.receive 在建这条 websocket 连接时就已经从配置里填好
 // (见 handler.go)。
 func onFileRelayOpen(c *Client, msg *Message) {
@@ -576,7 +576,7 @@ func openRelayConn(client *Client, toEmail, op string) (fileConn, *fileRelaySess
 	return secured, s, nil
 }
 
-// sendFileViaRelay 经服务端中继(不打洞、不需要 directAccept)把一个文件发给 toEmail。
+// sendFileViaRelay 经服务端中继(不打洞、不需要 direct.accept)把一个文件发给 toEmail。
 func sendFileViaRelay(client *Client, toEmail string, it fileItem, onProgress func(int64)) (string, error) {
 	secured, sess, err := openRelayConn(client, toEmail, "")
 	if err != nil {

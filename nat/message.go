@@ -38,7 +38,7 @@ type AuthMessage struct {
 	Token string
 	Xtime int64
 
-	// Direct 表示本订阅方参与 QUIC 直连(配了 directAccept 或 direct[])。
+	// Direct 表示本订阅方参与 QUIC 直连(配了 direct.accept 或 direct.rules[])。
 	//
 	// 服务端据此放行空订阅: 直连拓扑下入口在订阅方自己机器上, 服务端不需要配
 	// server.forward, 订阅方也不需要 subscribe 头部规则, 两边都为空时若不放行,
@@ -49,7 +49,7 @@ type AuthMessage struct {
 	// Receive 表示本订阅方配了 websocket.client.receive.dir, 可能被别人 -send/-recv。
 	//
 	// 同样用于放行空订阅: 中继路径(-via relay)收发文件都要服务端从 hub 里按 email
-	// 查到这条连接(见 nat/file_relay.go GetClientByEmail), 不要求配 directAccept ——
+	// 查到这条连接(见 nat/file_relay.go GetClientByEmail), 不要求配 direct.accept ——
 	// 这条连接本身不参与直连打洞、也没有 forward/subscribe, 若不额外放行就会在这里
 	// 被当成"什么都不做"的空连接拒掉, receive 也就永远收不到任何东西。
 	// 不参与 token 计算; 旧版客户端不发这个字段, 反序列化为 false, 行为不变。

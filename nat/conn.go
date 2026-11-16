@@ -46,6 +46,23 @@ var upgrader = websocket.Upgrader{
 	WriteBufferSize: 1024,
 }
 
+// AuthLookup 是可选的鉴权回调钩子。若非 nil，serveWs 会用它替代从全局 router 配置里
+// 查 ServerUser，让外部进程（如 cloudme-broker）能在运行时动态查库鉴权，而不必把账号
+// 写死在 router.yaml 里。
+//
+// 参数：
+//   - user：订阅方发来的 user（对 cloudme 来说是机器所属真实用户的英文名 handle，全局唯一）。
+//   - email：订阅方发来的 email，格式 "{machine_key}@{tenant_slug}"——因为同一用户可能拥有
+//     多台机器（每机一把 Ed25519 密钥），仅靠 user 无法定位到具体那一台，必须借 email 里的
+//     机器标识 + 租户标识反查该机器的公钥。
+//
+// 保持 nil 时退化为原来的配置查表行为（conf.RouterConfig().Websocket.Server.LookupUser），
+// 现有 yaml 配置方式完全不受影响。cloudme 在启动信令服务端之前把它设成查库回调即可。
+//
+// 回调返回的 ServerUser 语义与 yaml 里的一致：Key 为该账号（具体那台机器）的 Ed25519 公钥（base64），
+// 设为非空即走密钥挑战-应答鉴权（见 authByKey）；Disable=true 表示该账号停用，鉴权直接拒绝。
+var AuthLookup func(user, email string) (conf.ServerUser, bool)
+
 // connSeq 服务端(B)连接序号, 用于给每条连接生成一个贯穿其生命周期的日志前缀
 // (见 serveWs 的 tag), 方便在同一 email 多次重连/并发中继时把日志行对上号。
 var connSeq atomic.Uint64
@@ -174,7 +191,16 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	}
 	// 先查账号再验凭据: 走哪套鉴权(密码还是密钥)由这个账号自己的配置决定, 而时钟检查
 	// 只对密码方案有意义 —— 密钥方案存在的理由正是不依赖时钟, 不能放在分支前一刀切。
-	su, found := conf.RouterConfig().Websocket.Server.LookupUser(user.User)
+	//
+	// 查账号优先走注入的 AuthLookup 钩子（cloudme-broker 的查库路径）；钩子为 nil 时
+	// 退化为从全局 router 配置查表。两者返回语义一致。
+	var su conf.ServerUser
+	var found bool
+	if AuthLookup != nil {
+		su, found = AuthLookup(user.User, user.Email)
+	} else {
+		su, found = conf.RouterConfig().Websocket.Server.LookupUser(user.User)
+	}
 	if !found || su.Disable {
 		if found {
 			log.Printf("serveWs client email %s ignore, user %s is disabled\n", user.Email, user.User)
@@ -204,7 +230,12 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(subscribe) == 0 {
-		if reason, ok := emptySubscribeAllowed(user); ok {
+		// 动态鉴权模式下(AuthLookup 非 nil), 连接由 broker 托管, 其连通性由 broker
+		// 而非静态 yaml 规则决定 —— 允许空订阅保持在线, 不必为了"有活干"而配
+		// forward/direct/receive。静态配置模式仍走原规则(emptySubscribeAllowed)。
+		if AuthLookup != nil {
+			log.Printf("[%s] serveWs client email %s empty subscribe, allowed (dynamic auth)\n", tag, user.Email)
+		} else if reason, ok := emptySubscribeAllowed(user); ok {
 			log.Printf("[%s] serveWs client email %s empty subscribe, allowed for %s\n", tag, user.Email, reason)
 		} else {
 			log.Printf("[%s] serveWs client email %s ignore, subscribe is empty\n", tag, user.Email)
@@ -234,12 +265,12 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 // 要干"的场景, 缺了任何一种服务端都会一直拒绝:
 //  1. isForwardEmail: 该 email 是某条 server.forward 规则的目标(仅走裸TCP转发),
 //     这是服务端自己的配置, 不需要客户端声明什么。
-//  2. user.Direct: 该订阅方参与 QUIC 直连(配了 directAccept 或 direct[]) —— 直连
-//     的入口在订阅方自己机器上, 服务端不需要配 server.forward, 订阅方也不需要头部
-//     订阅规则, 不放行的话直连双方都会卡在这一步连不上。
+//  2. user.Direct: 该订阅方参与 QUIC 直连(配了 direct.accept 或 direct.rules[]) ——
+//     直连的入口在订阅方自己机器上, 服务端不需要配 server.forward, 订阅方也不需要
+//     头部订阅规则, 不放行的话直连双方都会卡在这一步连不上。
 //  3. user.Receive: 该订阅方配了 websocket.client.receive.dir, 可能被别人用
 //     -send/-recv 中继(relay)方式收发文件——中继要靠服务端从 hub 按 email 查到这条
-//     连接, 不要求配 directAccept, 不放行的话 receive 永远收不到任何东西。
+//     连接, 不要求配 direct.accept, 不放行的话 receive 永远收不到任何东西。
 //
 // 三者都没有的连接才是真的"什么都不做"——继续放行的话服务端也无法把它路由给任何
 // 请求方, 保留这条连接纯属陪跑。

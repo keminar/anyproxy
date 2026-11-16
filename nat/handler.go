@@ -76,13 +76,13 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
 	}
 	// 这条配置没有任何理由让常驻进程为它发起连接(见 conf.WsClient.
 	// WantsPersistentConnect): 要么开着 sendRecvOnly 强制跳过, 要么
-	// subscribe/forward/direct/directAccept/receive.dir 全是空的——服务端同样会因为
-	// 它"什么都不做"而不断拒绝并断开(见 nat/conn.go emptySubscribeAllowed), 常驻
-	// 进程连上去纯属陪跑, 还会在服务端刷一片"ignore, subscribe is empty"日志, 不如
-	// 不发起。这条配置本身仍然完好, 可以被 pickClientConfig 挑去跑 -send/-recv,
-	// 那条路径不经过这里, 不受影响。
+	// subscribe/forward/direct.rules/direct.accept/direct.relay/receive.dir 全是空的——
+	// 服务端同样会因为它"什么都不做"而不断拒绝并断开(见 nat/conn.go
+	// emptySubscribeAllowed), 常驻进程连上去纯属陪跑, 还会在服务端刷一片"ignore,
+	// subscribe is empty"日志, 不如不发起。这条配置本身仍然完好, 可以被
+	// pickClientConfig 挑去跑 -send/-recv, 那条路径不经过这里, 不受影响。
 	if !cfg.WantsPersistentConnect() {
-		log.Printf("ws client entry email=%q has nothing for a persistent connection to do (no subscribe/forward/direct/directAccept/receive.dir, or sendRecvOnly is set); skip connect\n", cfg.Email)
+		log.Printf("ws client entry email=%q has nothing for a persistent connection to do (no subscribe/forward/direct.rules/direct.accept/direct.relay/receive.dir set, or sendRecvOnly is set); skip connect\n", cfg.Email)
 		return
 	}
 	addrs := strings.Split(cfg.Connect, "://")

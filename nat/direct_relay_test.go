@@ -382,7 +382,7 @@ func TestRelayDropsUnknownSource(t *testing.T) {
 	}
 }
 
-// TestRelayStaticEndpoint 配了 directRelayPublic 时: 跳过反射器、把 socket 绑到配置端口, 直接
+// TestRelayStaticEndpoint 配了 direct.relayPublic 时: 跳过反射器、把 socket 绑到配置端口, 直接
 // 用配置端点当 E; 盲转发照常。覆盖"VPS 挂在随机出口 NAT 后、改用固定 DNAT 入站"的场景。
 func TestRelayStaticEndpoint(t *testing.T) {
 	// 先抢一个空闲端口当"公网/本地"端口(回环上二者相同, 无 NAT)。
@@ -525,7 +525,7 @@ func TestRelayEndToEnd(t *testing.T) {
 		token  = "relay-e2e-token"
 	)
 
-	// C: 开 directAccept, receive.allow 里认 A 的 uuid(中继鉴权复用它)。
+	// C: 开 direct.accept, receive.allow 里认 A 的 uuid(中继鉴权复用它)。
 	c := newDirectPeer("test-c", conf.WsClient{
 		Direct:  conf.DirectSettings{Accept: true},
 		Receive: conf.ClientReceive{Allow: []conf.AllowedSender{{Email: aEmail, UUID: testUUIDA}}},

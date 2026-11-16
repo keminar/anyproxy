@@ -32,7 +32,7 @@ const sendDialTimeout = 30 * time.Second
 // via 除了这两个关键字外还可以填一个 email——见 resolveVia。
 const (
 	ViaDirect = "direct" // 打洞直连(A<->C, 不经服务端转发数据), 默认
-	ViaRelay  = "relay"  // 经服务端 B 中继转发(不打洞, 不需要对端开 directAccept)
+	ViaRelay  = "relay"  // 经服务端 B 中继转发(不打洞, 不需要对端开 direct.accept)
 )
 
 // resolveVia 解出 -via 参数的真实含义。三种取值:
@@ -95,9 +95,9 @@ func splitSendTo(to string) (email, subdir string, err error) {
 //     回落, 与直连入口的约定一致(见 directPeer.handleEntry)。要传输保密(QUIC 全程加密)、
 //     或双方都不方便让 B 看到明文时用这条。
 //   - ViaRelay("relay"): 不打洞, 只要 A、C 都连着同一个 B 就能传, 不需要对端开
-//     directAccept。代价是数据经过 B(信令与直连一样鉴权发起方身份, 但字节本身
+//     direct.accept。代价是数据经过 B(信令与直连一样鉴权发起方身份, 但字节本身
 //     B 是能看到的, 不像直连那样端到端加密), 且吞吐受 B 的带宽限制。
-//   - 一台公网 VPS 的 email: 仍是打洞直连, 但打洞对象换成这台 VPS(需开 directRelay)的
+//   - 一台公网 VPS 的 email: 仍是打洞直连, 但打洞对象换成这台 VPS(需开 direct.relay)的
 //     盲转发中继端点——两个居民各自朝 VPS 打洞, QUIC/TLS 仍端到端在 A<->C, VPS 只盲
 //     转发不透明包、看不到明文。用于双方都在受限 CGNAT 后彼此直连打不通、但各自能连通
 //     该 VPS 的场景。等价于配置里 direct[].via, 只是这里是一次性命令行、不需要写进配置

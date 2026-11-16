@@ -42,7 +42,7 @@ func echoTarget(t *testing.T) (addr string, stop func()) {
 	return ln.Addr().String(), func() { ln.Close() }
 }
 
-// newAcceptPeer 起一个开了 directAccept 的 C 侧 directPeer。
+// newAcceptPeer 起一个开了 direct.accept 的 C 侧 directPeer。
 func newAcceptPeer(t *testing.T, forward map[string]string) *directPeer {
 	t.Helper()
 	d := newDirectPeer("test-c", conf.WsClient{}, forward)

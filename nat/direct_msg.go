@@ -70,7 +70,7 @@ type DirectReady struct {
 	// 它们同时打, 谁先通谁被观测到, 都通则按 RTT + 地址类型偏置择优。
 	Candidates  []directCandidate `json:"candidates"`
 	Fingerprint string            `json:"fingerprint"` //自签证书的 SHA-256 指纹, 供对端固定校验
-	Err         string            `json:"err"`         //非空表示 C 这边没法接受直连(没开 directAccept 等)
+	Err         string            `json:"err"`         //非空表示 C 这边没法接受直连(没开 direct.accept 等)
 
 	// Endpoint 是 Candidates 出现之前的单端点字段, 只为兼容旧版对端而保留(填第一条
 	// 候选)。新版两边都优先看 Candidates。
@@ -191,7 +191,7 @@ type DirectPunching struct {
 }
 
 // DirectOffer 服务端回给 A 的结果。Err 非空表示这次直连没法建立(对方不在线、没开
-// directAccept 等), 此时按"直接失败"处理, 不做中继回落。
+// direct.accept 等), 此时按"直接失败"处理, 不做中继回落。
 type DirectOffer struct {
 	PeerAddrs   []directCandidate `json:"peerAddrs"`   //C 的全部候选端点
 	Fingerprint string            `json:"fingerprint"` //C 的证书指纹

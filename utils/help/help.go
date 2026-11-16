@@ -52,7 +52,7 @@ func Usage() {
 	fmt.Fprintf(os.Stdout, "                   (with -to <email> -via direct|relay|<VPS email>; all end-to-end encrypted and require\n")
 	fmt.Fprintf(os.Stdout, "                   the receiver's websocket.client.receive.allow to list this machine's uuid; direct\n")
 	fmt.Fprintf(os.Stdout, "                   punches through NAT, relay goes through the server B (no punching needed), and a VPS\n")
-	fmt.Fprintf(os.Stdout, "                   email blindly relays the NAT punch through that public VPS (needs directRelay enabled\n")
+	fmt.Fprintf(os.Stdout, "                   email blindly relays the NAT punch through that public VPS (needs direct.relay enabled\n")
 	fmt.Fprintf(os.Stdout, "                   there) instead of punching straight to the peer -- for when both sides are behind\n")
 	fmt.Fprintf(os.Stdout, "                   CGNAT and cannot punch to each other directly but can each reach that VPS, with\n")
 	fmt.Fprintf(os.Stdout, "                   QUIC/TLS still ending end-to-end between the two peers; default direct)\n")

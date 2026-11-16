@@ -52,7 +52,7 @@ type Client struct {
 	uplink *udpUplink
 
 	// receive 仅订阅方侧: 接收文件的配置, 供文件中继在这条连接上收文件时查
-	// receive.dir/allow(见 file_relay.go 的 onFileRelayOpen)。不要求开 directAccept——
+	// receive.dir/allow(见 file_relay.go 的 onFileRelayOpen)。不要求开 direct.accept——
 	// 中继路径不依赖 QUIC 直连那一套。
 	receive conf.ClientReceive
 
