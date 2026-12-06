@@ -30,6 +30,11 @@ type Client struct {
 
 	Email string
 
+	// RemoteIP 是这条连接建立时的 TCP 对端 IP。服务端(serveWs)才赋值, 订阅方侧
+	// 保持零值。用对端地址而不是 X-Real-IP 等头部: 头部由客户端自己写, 可被伪造,
+	// 生命周期事件里把它当"这台机器从哪连过来"的证据会误导排障。
+	RemoteIP string
+
 	// 订阅特征
 	Subscribe []SubscribeMessage
 

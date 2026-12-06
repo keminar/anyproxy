@@ -543,7 +543,17 @@ type WsServer struct {
 	Listen  string          `yaml:"listen"`  //websocket 监听地址
 	Users   []ServerUser    `yaml:"users"`   //鉴权账号数组, 每条 {user, pass, disable}, 不同订阅方各用各的账号
 	AllowIP []string        `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 按真实TCP来源判定; 同时约束 websocket 订阅方接入与裸TCP转发入口(forward.listen)的来源
-	Forward []ServerForward `yaml:"forward"` //裸TCP端口转发入口(见 ServerForward)
+	// 可信反向代理(CIDR/单IP): server 挂在 nginx 等代理后面时配置它, 此时客户端 IP
+	// 取代理覆盖写入的 X-Real-IP 头(nginx: proxy_set_header X-Real-IP $remote_addr;),
+	// allowIP 白名单与 Client.RemoteIP 都以该 IP 为准; 留空则一律按 TCP 对端判定,
+	// 请求头一律不信。注意 forward 裸 TCP 转发没有 HTTP 头可依, 仍按 TCP 对端判定。
+	TrustedProxies []string `yaml:"trustedProxies"`
+	// 网关密钥: 请求头 X-Gateway-Secret 与它一致(constant-time 比较)时同样视为
+	// "经过可信代理"而信任 X-Real-IP, 与 trustedProxies 是"或"的关系。适合代理
+	// IP 不可控(云 LB/容器)的场景; 启用时必须保证后端端口只有代理可达(loopback/
+	// 防火墙), 否则直连者可以自带 secret 和 X-Real-IP 两个头伪造。留空不启用。
+	TrustedProxySecret string          `yaml:"trustedProxySecret"`
+	Forward            []ServerForward `yaml:"forward"` //裸TCP端口转发入口(见 ServerForward)
 }
 
 // LookupUser 按订阅方发来的 user 查 users 里的账号。found=false 表示查无此人;

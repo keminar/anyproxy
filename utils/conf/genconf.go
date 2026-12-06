@@ -389,6 +389,16 @@ func genWebsocketServer() string {
     # 可接入来源 IP 白名单(CIDR/单 IP), 留空不限制; loopback 始终放行
     allowIP:
     #  - 172.17.0.0/16
+    # 可信反向代理(CIDR/单 IP): server 挂在 nginx 等代理后面时配置它, 客户端 IP 改取
+    # 代理覆盖写入的 X-Real-IP 头(nginx: proxy_set_header X-Real-IP $remote_addr;),
+    # allowIP 白名单与连接事件都以该 IP 为准; 留空则一律按 TCP 对端, 请求头一律不信
+    trustedProxies:
+    #  - 127.0.0.1
+    #  - 10.0.0.0/8
+    # 网关密钥: 请求头 X-Gateway-Secret 与它一致时同样信任 X-Real-IP, 与
+    # trustedProxies 是"或"的关系, 适合代理 IP 不可控(云 LB/容器)的场景;
+    # 启用时必须保证后端端口只有代理可达, 否则直连者可自带两个头伪造
+    trustedProxySecret:
     # 端口转发入口: 在本机 listen 收连接, 转给该 email 的订阅方, 由对方按 tag 查它的 client.forward
     # listen 可加协议前缀 tcp://(默认, 可不写) / udp:// / both://, both 适合 RDP(TCP 3389 + UDP 3389)
     forward:

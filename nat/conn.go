@@ -158,11 +158,11 @@ func NewServer(addr *string) {
 
 // serveWs handles websocket requests from the peer.
 func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
-	// server.allowIP 白名单: 按真实 TCP 来源(r.RemoteAddr)判定, 不信可伪造的头部;
+	// server.allowIP 白名单: 按 clientIPOf 解析出的真实客户端 IP 判定;
 	// 命中即拒绝, 连 upgrade 都不做。为空则不限制。
-	peerIP, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if !serverIPAllowed(peerIP) {
-		log.Printf("serveWs deny ip %s, not in websocket.server.allowIP\n", peerIP)
+	clientIP := clientIPOf(r)
+	if !serverIPAllowed(clientIP) {
+		log.Printf("serveWs deny ip %s, not in websocket.server.allowIP\n", clientIP)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -247,7 +247,7 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 
 	clientNum := hub.ClientCount()
 	// 注册连接
-	client := &Client{hub: hub, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag}
+	client := &Client{hub: hub, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP}
 	client.hub.register <- client
 	clientNum++ //这里不用len计算是因为chan异步不确认谁先执行
 
@@ -292,6 +292,67 @@ func emptySubscribeAllowed(user AuthMessage) (reason string, ok bool) {
 }
 
 // getIPAdress 客户端IP
+// trustedProxyIP 判断这次握手的 TCP 直连对端是否是 websocket.server.trustedProxies
+// 配置里的可信反向代理。列表为空则不存在可信代理, 一律按 TCP 对端当客户端。
+// loopback 不隐式可信: 服务器本机的任何进程都能连上来并伪造 X-Real-IP, 必须显式
+// 配置进 trustedProxies 才算数。
+func trustedProxyIP(ip string) bool {
+	trusted := conf.RouterConfig().Websocket.Server.TrustedProxies
+	if len(trusted) == 0 {
+		return false
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return false
+	}
+	for _, p := range trusted {
+		if ipInCIDR(parsed, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIPOf 解析这次 websocket 握手的"客户端 IP", serveWs 的 allowIP 白名单与
+// Client.RemoteIP(进而连接事件记录的来源 IP)都以它为准。判定"这次连接是否经过
+// 可信代理"有两条等价通道, 命中任一即认 X-Real-IP:
+//   - TCP 对端命中 trustedProxies(CIDR/单IP);
+//   - 请求头 X-Gateway-Secret 与 websocket.server.trustedProxySecret 一致
+//     (constant-time 比较), 适合代理 IP 不可控(云 LB/容器)的场景。
+//
+// 两条通道都要求代理**覆盖写入** X-Real-IP(nginx: proxy_set_header X-Real-IP
+// $remote_addr;), 透传等于把伪造权交回客户端; 头缺失/解析不出时退回对端地址,
+// 宁可记成代理 IP 也不记错值。两通道都未命中时一律按 TCP 对端, 请求头一律不信
+// (回环也不隐式可信 —— 本机进程同样能伪造头, 必须显式配置才算数)。
+// X-Forwarded-For 是逐跳可伪造的链, 维持上游一贯口径不采用(见 getIPAdress 注释)。
+//
+// 安全前提: secret 通道挡不住"直连后端"的伪造 —— 攻击者直连时 secret 和
+// X-Real-IP 两个头都能自己带, 所以配了 trustedProxySecret 的部署必须保证后端
+// 端口只有代理可达(loopback/防火墙); CIDR 通道没有这个前提, 直连天然免疫。
+func clientIPOf(r *http.Request) string {
+	peerIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if !trustedProxyIP(peerIP) && !proxySecretOK(r.Header.Get("X-Gateway-Secret")) {
+		return peerIP
+	}
+	for _, ip := range strings.Split(r.Header.Get("X-Real-IP"), ",") {
+		ip = strings.TrimSpace(ip)
+		if net.ParseIP(ip) != nil {
+			return ip
+		}
+	}
+	return peerIP
+}
+
+// proxySecretOK 判断请求头里的网关密钥是否与 websocket.server.trustedProxySecret
+// 一致。服务端未配置时恒 false(通道关闭); 比较用 constant-time, 防逐字节爆破。
+func proxySecretOK(given string) bool {
+	want := conf.RouterConfig().Websocket.Server.TrustedProxySecret
+	if want == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(given), []byte(want)) == 1
+}
+
 // serverIPAllowed 判断接入 websocket 服务端的客户端 IP 是否在 server.allowIP 内。
 // 为空则不限制; loopback(本机自连) 始终放行; 支持 CIDR 与单 IP。
 func serverIPAllowed(ip string) bool {
