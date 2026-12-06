@@ -357,6 +357,15 @@ func getIPAdress(req *http.Request, head []string) string {
 //
 // 失败时原因已经回给对端, 返回的 error 只用于服务端日志。
 func authClient(conn *websocket.Conn, user AuthMessage, su conf.ServerUser) error {
+	// Keys(多把)是 cloudme-broker 注入的活凭据集合, 优先于 yaml 里的单把 Key。
+	if len(su.Keys) > 0 {
+		if !user.KeyAuth {
+			conn.WriteMessage(websocket.TextMessage, []byte(
+				"auth err: server expects key auth for this user, please set websocket.client.key"))
+			return fmt.Errorf("user %s is key-auth, but client sent a password token", user.User)
+		}
+		return authByKeys(conn, user, su.Keys)
+	}
 	if su.Key != "" {
 		if !user.KeyAuth {
 			conn.WriteMessage(websocket.TextMessage, []byte(
@@ -409,6 +418,15 @@ func authByPass(conn *websocket.Conn, user AuthMessage, pass string) error {
 // authByKey 密钥方案: 服务端发一次性随机数, 客户端用私钥签名, 服务端用配置里的公钥验签。
 // 随机数只用一次, 防重放不靠时间戳, 所以这条路径完全不看时钟。
 func authByKey(conn *websocket.Conn, user AuthMessage, pubKey string) error {
+	return authByKeys(conn, user, []string{pubKey})
+}
+
+// authByKeys 是多把公钥版本: 挑战只发一次、签名只收一次, 然后拿候选公钥逐把验签。
+//
+// 为什么可以只发一次挑战: 挑战值与被验的是同一段字节, 换的只是"用哪把公钥解"。
+// 一个账号名下有多台机器各自生成密钥对时(cloudme 的一人多钥), 只有这样才能让
+// 任何一台都能连上, 而不是"必须跟最早那把一致"。
+func authByKeys(conn *websocket.Conn, user AuthMessage, pubKeys []string) error {
 	challengeB64, challenge, err := newAuthChallenge()
 	if err != nil {
 		conn.WriteMessage(websocket.TextMessage, []byte("auth err: server failed to create challenge"))
@@ -426,9 +444,17 @@ func authByKey(conn *websocket.Conn, user AuthMessage, pubKey string) error {
 	if err != nil {
 		return fmt.Errorf("read signature: %w", err)
 	}
-	if err := verifyChallenge(pubKey, challenge, sig.Signature); err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("key err: "+err.Error()))
-		return fmt.Errorf("key auth failed: %w", err)
+	var lastErr error
+	for _, pubKey := range pubKeys {
+		if err := verifyChallenge(pubKey, challenge, sig.Signature); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
 	}
-	return nil
+	if lastErr == nil {
+		lastErr = errors.New("no public key configured for this user")
+	}
+	conn.WriteMessage(websocket.TextMessage, []byte("key err: "+lastErr.Error()))
+	return fmt.Errorf("key auth failed: %w", lastErr)
 }

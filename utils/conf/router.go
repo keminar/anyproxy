@@ -527,7 +527,15 @@ type ServerUser struct {
 	// 相比密码的两个好处: 鉴权走挑战-应答, 不依赖两端时钟同步(密码方案的 token 带
 	// 时间戳, 时差超限即连不上); 服务端只存公钥, 配置泄露也无法用于登录。
 	Key     string `yaml:"key"`
-	Disable bool   `yaml:"disable"` //true 时该账号停用: 鉴权直接拒绝, 不用删配置/改密码就能临时停掉某个订阅端
+	// Keys 是同一账号可用的**多把** Ed25519 公钥(base64)。它只由程序注入
+	// (cloudme-broker 从库里取"这个用户登记过的全部钥匙"), 不从 yaml 读: 配置
+	// 文件表达的是"这个文件里写死的一把", 而动态鉴权模式下钥匙是活的, 随时
+	// 可能在控制台被加一把或删一把。
+	//
+	// 与 Key 的关系: Keys 非空时优先用它(逐把验签, 任意一把匹配即通过), Key 只
+	// 为静态 yaml 配置和旧调用方保留。两者都空则这个账号没有可用凭据。
+	Keys    []string `yaml:"-"`
+	Disable bool     `yaml:"disable"` //true 时该账号停用: 鉴权直接拒绝, 不用删配置/改密码就能临时停掉某个订阅端
 }
 
 // WsServer 服务端(tunnel侧)websocket配置。配了 server.listen 才起服务。
