@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/keminar/anyproxy/config"
@@ -16,11 +17,14 @@ import (
 type ClientLifecycleEvent struct {
 	// Kind 取 "connect" 或 "disconnect"。
 	Kind string
+	// ConnID 在当前进程内唯一；同一连接的 connect 和 disconnect 使用相同 ID。
+	// 进程重启后会重新编号，不是跨进程的持久标识。
+	ConnID uint64
 	// Email 是订阅方报上来的 email（cloudme 下为 "{machine_key}@{org_slug}"）。
 	Email string
 	// User 是订阅方报上来的用户名。
 	User string
-	// RemoteIP 是 TCP 对端地址（不是 X-Real-IP 这类可伪造的头部）。
+	// RemoteIP 是服务端解析的客户端地址，可能来自可信代理。
 	RemoteIP string
 	// At 是事件发生的时刻。
 	At time.Time
@@ -32,21 +36,10 @@ type ClientLifecycleEvent struct {
 // 回调在 hub.run() 的串行循环里同步调用，**必须立即返回、不得阻塞**：这里卡住会
 // 阻塞整条 hub 的消息广播。需要落库/网络 I/O 的实现应把事件投进自己的带缓冲队列
 // 由后台 goroutine 消费，队列满时宁愿丢事件也不要等。
+// 在线状态应按 Email 维护活跃 ConnID 集合；下线事件只移除对应连接。
 var ClientLifecycle func(ClientLifecycleEvent)
 
-// emitClientLifecycle 在 hook 非 nil 时发一条事件。调用方必须在 Hub 的锁之外调它。
-func emitClientLifecycle(kind string, client *Client) {
-	if ClientLifecycle == nil || client == nil {
-		return
-	}
-	ClientLifecycle(ClientLifecycleEvent{
-		Kind:     kind,
-		Email:    client.Email,
-		User:     client.User,
-		RemoteIP: client.RemoteIP,
-		At:       time.Now(),
-	})
-}
+var lifecycleConnSeq atomic.Uint64
 
 // Hub maintains the set of active clients and broadcasts messages to the
 // clients.
@@ -57,8 +50,8 @@ type Hub struct {
 	// 同步读 clients 的, 并不经过 run() 那几个 channel——不加锁就是并发读写 map, 轻则
 	// -race 报错, 重则 "fatal error: concurrent map read and map write" 直接崩掉进程。
 	mu sync.RWMutex
-	// Registered clients.
-	clients map[*Client]bool
+	// Clients and their lifecycle connection IDs.
+	clients map[*Client]uint64
 
 	// Inbound messages from the clients.
 	broadcast chan *CMessage
@@ -76,21 +69,48 @@ func newHub() *Hub {
 		broadcast:  make(chan *CMessage),
 		register:   make(chan *Client),
 		unregister: make(chan *Client),
-		clients:    make(map[*Client]bool),
+		clients:    make(map[*Client]uint64),
 	}
 }
 
 func (h *Hub) run() {
+	h.runWithLifecycle(func(event ClientLifecycleEvent) {
+		if hook := ClientLifecycle; hook != nil {
+			hook(event)
+		}
+	})
+}
+
+func (h *Hub) runWithLifecycle(hook func(ClientLifecycleEvent)) {
+	// 始终在 Hub 锁外通知，回调可以查询 Hub 状态。
+	emit := func(kind string, client *Client, id uint64) {
+		hook(ClientLifecycleEvent{
+			Kind:     kind,
+			ConnID:   id,
+			Email:    client.Email,
+			User:     client.User,
+			RemoteIP: client.RemoteIP,
+			At:       time.Now(),
+		})
+	}
 	for {
 		select {
-		case client := <-h.register:
+		case client, ok := <-h.register:
+			if !ok {
+				return
+			}
 			h.mu.Lock()
-			h.clients[client] = true
+			if _, exists := h.clients[client]; exists {
+				h.mu.Unlock()
+				continue
+			}
+			id := lifecycleConnSeq.Add(1)
+			h.clients[client] = id
 			h.mu.Unlock()
-			emitClientLifecycle("connect", client)
+			emit("connect", client, id)
 		case client := <-h.unregister:
 			h.mu.Lock()
-			_, ok := h.clients[client]
+			id, ok := h.clients[client]
 			if ok {
 				delete(h.clients, client)
 			}
@@ -99,7 +119,7 @@ func (h *Hub) run() {
 			if ok {
 				close(client.send)
 				client.quietLog("[%s] client email %s disconnected, total client nums %d\n", client.tag, client.Email, n)
-				emitClientLifecycle("disconnect", client)
+				emit("disconnect", client, id)
 				// 拆掉这个 Client 牵涉到的文件中继路由(如果有): 不拆的话另一端的
 				// msgPipe 会在 Read() 上无限期挂着, 表现就是"传输莫名其妙卡住"。
 				// 这个 Hub 类型两处角色(B 的 ServerHub、订阅方自己的本地 hub)共用
@@ -124,9 +144,10 @@ func (h *Hub) run() {
 			// 队列满被踢的客户端在这里记一次: 它不会走 unregister 分支, 不补上就
 			// 少一条下线事件。先暂存 client、解锁后再发 hook, 避免在锁内调外部代码。
 			var dropped *Client
+			var droppedID uint64
 			h.mu.Lock()
 		Exit:
-			for client := range h.clients {
+			for client, id := range h.clients {
 				if client != cmessage.client {
 					continue
 				}
@@ -137,14 +158,16 @@ func (h *Hub) run() {
 				default: // 当send chan写不进时会走进default，防止某一个send卡着影响整个系统
 					close(client.send)
 					delete(h.clients, client)
-					dropped = client
+					dropped, droppedID = client, id
 					log.Printf("net_client_send_chan_full, client email %s disconnected\n", client.Email)
 					err = errors.New("send queue is full, this client was disconnected")
 					break Exit
 				}
 			}
 			h.mu.Unlock()
-			emitClientLifecycle("disconnect", dropped)
+			if dropped != nil {
+				emit("disconnect", dropped, droppedID)
+			}
 			cmessage.signal(err)
 		}
 	}

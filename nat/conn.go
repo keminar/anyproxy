@@ -60,7 +60,7 @@ var upgrader = websocket.Upgrader{
 // 现有 yaml 配置方式完全不受影响。cloudme 在启动信令服务端之前把它设成查库回调即可。
 //
 // 回调返回的 ServerUser 语义与 yaml 里的一致：Key 为该账号（具体那台机器）的 Ed25519 公钥（base64），
-// 设为非空即走密钥挑战-应答鉴权（见 authByKey）；Disable=true 表示该账号停用，鉴权直接拒绝。
+// 设为非空即走密钥挑战-应答鉴权（见 authByKey）；Disable=true 或未提供任何凭据时直接拒绝。
 var AuthLookup func(user, email string) (conf.ServerUser, bool)
 
 // connSeq 服务端(B)连接序号, 用于给每条连接生成一个贯穿其生命周期的日志前缀
@@ -158,10 +158,9 @@ func NewServer(addr *string) {
 
 // serveWs handles websocket requests from the peer.
 func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
-	// server.allowIP 白名单: 按 clientIPOf 解析出的真实客户端 IP 判定;
-	// 命中即拒绝, 连 upgrade 都不做。为空则不限制。
-	clientIP := clientIPOf(r)
-	if !serverIPAllowed(clientIP) {
+	// 白名单非空时，可信代理必须提供真实客户端 IP，不能以代理地址代替。
+	clientIP, fromProxy := clientIPOf(r)
+	if !serverIPAllowedWithLoopback(clientIP, !fromProxy) {
 		log.Printf("serveWs deny ip %s, not in websocket.server.allowIP\n", clientIP)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -172,6 +171,14 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		log.Println("serveWs", err)
 		return
 	}
+
+	// 握手未完成时由当前处理函数关闭连接；成功后交给 Client 的读写循环。
+	registered := false
+	defer func() {
+		if !registered {
+			conn.Close()
+		}
+	}()
 
 	// tag 贯穿这条连接生命周期的日志前缀, 见 connSeq 的注释。
 	tag := fmt.Sprintf("#%d", connSeq.Add(1))
@@ -196,8 +203,9 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	// 退化为从全局 router 配置查表。两者返回语义一致。
 	var su conf.ServerUser
 	var found bool
-	if AuthLookup != nil {
-		su, found = AuthLookup(user.User, user.Email)
+	lookup := AuthLookup
+	if lookup != nil {
+		su, found = lookup(user.User, user.Email)
 	} else {
 		su, found = conf.RouterConfig().Websocket.Server.LookupUser(user.User)
 	}
@@ -208,6 +216,12 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 			log.Printf("serveWs client email %s ignore, user is error\n", user.Email)
 		}
 		conn.WriteMessage(websocket.TextMessage, []byte("user err"))
+		return
+	}
+	// 只收紧动态账号，避免修改旧 YAML 的空密码行为。
+	if lookup != nil && len(su.Keys) == 0 && su.Key == "" && su.Pass == "" {
+		log.Printf("[%s] serveWs client email %s ignore, dynamic user %s has no credentials\n", tag, user.Email, user.User)
+		conn.WriteMessage(websocket.TextMessage, []byte("auth err: no credentials configured"))
 		return
 	}
 	if err := authClient(conn, user, su); err != nil {
@@ -233,7 +247,7 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		// 动态鉴权模式下(AuthLookup 非 nil), 连接由 broker 托管, 其连通性由 broker
 		// 而非静态 yaml 规则决定 —— 允许空订阅保持在线, 不必为了"有活干"而配
 		// forward/direct/receive。静态配置模式仍走原规则(emptySubscribeAllowed)。
-		if AuthLookup != nil {
+		if lookup != nil {
 			log.Printf("[%s] serveWs client email %s empty subscribe, allowed (dynamic auth)\n", tag, user.Email)
 		} else if reason, ok := emptySubscribeAllowed(user); ok {
 			log.Printf("[%s] serveWs client email %s empty subscribe, allowed for %s\n", tag, user.Email, reason)
@@ -249,10 +263,10 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	// 注册连接
 	client := &Client{hub: hub, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP}
 	client.hub.register <- client
+	registered = true
 	clientNum++ //这里不用len计算是因为chan异步不确认谁先执行
 
-	remote := getIPAdress(r, []string{"X-Real-IP"})
-	log.Printf("[%s] serveWs client email %s user %s ip %s connected, subscribe %v, total client nums %d\n", tag, user.Email, user.User, remote, subscribe, clientNum)
+	log.Printf("[%s] serveWs client email %s user %s ip %q connected, subscribe %v, total client nums %d\n", tag, user.Email, user.User, clientIP, subscribe, clientNum)
 
 	go client.writePump()
 	go client.serverReadPump()
@@ -291,7 +305,6 @@ func emptySubscribeAllowed(user AuthMessage) (reason string, ok bool) {
 	return strings.Join(reasons, ","), true
 }
 
-// getIPAdress 客户端IP
 // trustedProxyIP 判断这次握手的 TCP 直连对端是否是 websocket.server.trustedProxies
 // 配置里的可信反向代理。列表为空则不存在可信代理, 一律按 TCP 对端当客户端。
 // loopback 不隐式可信: 服务器本机的任何进程都能连上来并伪造 X-Real-IP, 必须显式
@@ -321,26 +334,26 @@ func trustedProxyIP(ip string) bool {
 //     (constant-time 比较), 适合代理 IP 不可控(云 LB/容器)的场景。
 //
 // 两条通道都要求代理**覆盖写入** X-Real-IP(nginx: proxy_set_header X-Real-IP
-// $remote_addr;), 透传等于把伪造权交回客户端; 头缺失/解析不出时退回对端地址,
-// 宁可记成代理 IP 也不记错值。两通道都未命中时一律按 TCP 对端, 请求头一律不信
-// (回环也不隐式可信 —— 本机进程同样能伪造头, 必须显式配置才算数)。
-// X-Forwarded-For 是逐跳可伪造的链, 维持上游一贯口径不采用(见 getIPAdress 注释)。
+// $remote_addr;), 且只接受一个有效 IP。头缺失或无效时 IP 为空，不以代理地址
+// 代替；配置了 allowIP 就会拒绝。两条通道都未命中时一律按 TCP 对端判断，
+// 不信请求头（回环也不隐式可信）。不采用 X-Forwarded-For。
 //
 // 安全前提: secret 通道挡不住"直连后端"的伪造 —— 攻击者直连时 secret 和
 // X-Real-IP 两个头都能自己带, 所以配了 trustedProxySecret 的部署必须保证后端
 // 端口只有代理可达(loopback/防火墙); CIDR 通道没有这个前提, 直连天然免疫。
-func clientIPOf(r *http.Request) string {
+func clientIPOf(r *http.Request) (ip string, fromProxy bool) {
 	peerIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if !trustedProxyIP(peerIP) && !proxySecretOK(r.Header.Get("X-Gateway-Secret")) {
-		return peerIP
+		return peerIP, false
 	}
-	for _, ip := range strings.Split(r.Header.Get("X-Real-IP"), ",") {
-		ip = strings.TrimSpace(ip)
+	values := r.Header.Values("X-Real-IP")
+	if len(values) == 1 {
+		ip := strings.TrimSpace(values[0])
 		if net.ParseIP(ip) != nil {
-			return ip
+			return ip, true
 		}
 	}
-	return peerIP
+	return "", true
 }
 
 // proxySecretOK 判断请求头里的网关密钥是否与 websocket.server.trustedProxySecret
@@ -356,6 +369,11 @@ func proxySecretOK(given string) bool {
 // serverIPAllowed 判断接入 websocket 服务端的客户端 IP 是否在 server.allowIP 内。
 // 为空则不限制; loopback(本机自连) 始终放行; 支持 CIDR 与单 IP。
 func serverIPAllowed(ip string) bool {
+	return serverIPAllowedWithLoopback(ip, true)
+}
+
+// 只有 TCP 直连的回环地址可以免查白名单；代理转交的地址必须匹配配置。
+func serverIPAllowedWithLoopback(ip string, allowLoopback bool) bool {
 	allows := conf.RouterConfig().Websocket.Server.AllowIP
 	if len(allows) == 0 {
 		return true
@@ -364,7 +382,7 @@ func serverIPAllowed(ip string) bool {
 	if parsed == nil {
 		return false
 	}
-	if parsed.IsLoopback() {
+	if allowLoopback && parsed.IsLoopback() {
 		return true
 	}
 	for _, p := range allows {
@@ -389,27 +407,6 @@ func ipInCIDR(ip net.IP, cidr string) bool {
 		return single.Equal(ip)
 	}
 	return false
-}
-
-func getIPAdress(req *http.Request, head []string) string {
-	var ipAddress string
-	// X-Forwarded-For容易被伪造,最好不用
-	if len(head) == 0 {
-		head = []string{"X-Real-IP"}
-	}
-	for _, h := range head {
-		for _, ip := range strings.Split(req.Header.Get(h), ",") {
-			ip = strings.TrimSpace(ip)
-			realIP := net.ParseIP(ip)
-			if realIP != nil {
-				ipAddress = ip
-			}
-		}
-	}
-	if len(ipAddress) == 0 {
-		ipAddress, _, _ = net.SplitHostPort(req.RemoteAddr)
-	}
-	return ipAddress
 }
 
 // authClient 校验一条订阅方的凭据。两套方案二选一, 由服务端上这个账号配了 key 还是

@@ -386,12 +386,13 @@ func genWebsocketServer() string {
     #    pass:
     #    key:
     #    disable: false
-    # 可接入来源 IP 白名单(CIDR/单 IP), 留空不限制; loopback 始终放行
+    # 可接入来源 IP 白名单(CIDR/单 IP), 留空不限制; 本机回环直连始终放行
     allowIP:
     #  - 172.17.0.0/16
     # 可信反向代理(CIDR/单 IP): server 挂在 nginx 等代理后面时配置它, 客户端 IP 改取
     # 代理覆盖写入的 X-Real-IP 头(nginx: proxy_set_header X-Real-IP $remote_addr;),
-    # allowIP 白名单与连接事件都以该 IP 为准; 留空则一律按 TCP 对端, 请求头一律不信
+    # allowIP 白名单与连接事件都以该 IP 为准; 启用白名单时, 可信代理没有提供单个有效 IP 就拒绝。
+    # 未识别为可信代理时按 TCP 对端判定。
     trustedProxies:
     #  - 127.0.0.1
     #  - 10.0.0.0/8

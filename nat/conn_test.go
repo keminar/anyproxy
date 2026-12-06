@@ -3,8 +3,11 @@ package nat
 import (
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/gorilla/websocket"
 	"github.com/keminar/anyproxy/utils/conf"
 )
 
@@ -82,104 +85,138 @@ func TestEmptySubscribeAllowed(t *testing.T) {
 	}
 }
 
-// TestClientIPOf clientIPOf 是 allowIP 白名单与连接事件来源 IP 的唯一取值口径:
-// 直连时头部一律不信; 只有对端显式配置进 trustedProxies 才认 X-Real-IP, 且该头
-// 必须由代理覆盖写入(nginx: proxy_set_header X-Real-IP $remote_addr;)。
 func TestClientIPOf(t *testing.T) {
 	old := conf.RouterConfig()
 	t.Cleanup(func() { conf.SetRouterConfig(old) })
-	conf.SetRouterConfig(&conf.Router{Websocket: conf.Websocket{Server: conf.WsServer{
-		TrustedProxies: []string{"127.0.0.1", "10.0.0.0/8"},
-	}}})
-
-	cases := []struct {
-		name       string
-		remoteAddr string
-		realIP     string
-		want       string
-	}{
-		// 直连: 客户端自己填的 X-Real-IP 是伪造, 不信
-		{"direct connection ignores header", "203.0.113.7:443", "1.2.3.4", "203.0.113.7"},
-		{"direct connection without header", "203.0.113.7:443", "", "203.0.113.7"},
-		// 可信代理: 认覆盖写入的头
-		{"trusted proxy uses X-Real-IP", "10.2.3.4:5555", "198.51.100.9", "198.51.100.9"},
-		{"trusted proxy ipv6 client", "10.2.3.4:5555", "2001:db8::1", "2001:db8::1"},
-		// 头缺失/是垃圾值: 退回对端地址, 宁可记成代理 IP 也不记错值
-		{"trusted proxy without header falls back to peer", "10.2.3.4:5555", "", "10.2.3.4"},
-		{"trusted proxy with garbage header falls back", "10.2.3.4:5555", "not-an-ip", "10.2.3.4"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			r, _ := http.NewRequest(http.MethodGet, "/", nil)
-			r.RemoteAddr = c.remoteAddr
-			if c.realIP != "" {
-				r.Header.Set("X-Real-IP", c.realIP)
-			}
-			if got := clientIPOf(r); got != c.want {
-				t.Fatalf("clientIPOf(addr=%s, xri=%q) = %s, want %s", c.remoteAddr, c.realIP, got, c.want)
-			}
-		})
-	}
-
-	// trustedProxies 留空: 头一律不信, 即使对端是本机回环 —— 本机任何进程都能
-	// 连上来伪造 X-Real-IP, 所以回环不隐式可信, 必须显式配置。
-	conf.SetRouterConfig(&conf.Router{Websocket: conf.Websocket{Server: conf.WsServer{}}})
-	r, _ := http.NewRequest(http.MethodGet, "/", nil)
-	r.RemoteAddr = "127.0.0.1:9000"
-	r.Header.Set("X-Real-IP", "6.6.6.6")
-	if got := clientIPOf(r); got != "127.0.0.1" {
-		t.Fatalf("empty trusted list: clientIPOf = %s, want 127.0.0.1", got)
-	}
-}
-
-// TestClientIPOfSecret 网关密钥通道: 请求头 X-Gateway-Secret 与服务端配置一致
-// (constant-time 比较)时, 即使对端不在 trustedProxies 里也信任 X-Real-IP ——
-// 适合代理 IP 不可控(云 LB/容器)的场景。未配置密钥时通道必须关闭, 头一律不信。
-func TestClientIPOfSecret(t *testing.T) {
-	old := conf.RouterConfig()
-	t.Cleanup(func() { conf.SetRouterConfig(old) })
-	conf.SetRouterConfig(&conf.Router{Websocket: conf.Websocket{Server: conf.WsServer{
-		TrustedProxySecret: "gateway-secret-1",
-	}}})
+	cfg := &conf.Router{Websocket: conf.Websocket{Server: conf.WsServer{
+		AllowIP:            []string{"198.51.100.0/24", "2001:db8::/32", "10.0.0.0/8"},
+		TrustedProxies:     []string{"127.0.0.1", "10.0.0.0/8"},
+		TrustedProxySecret: "test-secret",
+	}}}
+	conf.SetRouterConfig(cfg)
 
 	cases := []struct {
 		name       string
 		remoteAddr string
 		secret     string
-		realIP     string
-		want       string
+		realIP     []string
+		wantIP     string
+		fromProxy  bool
+		allowed    bool
 	}{
-		// 密钥正确: 直连对端也认头
-		{"correct secret trusts X-Real-IP", "203.0.113.7:443", "gateway-secret-1", "198.51.100.9", "198.51.100.9"},
-		// 密钥错/缺失: 直连对端不认头
-		{"wrong secret ignored", "203.0.113.7:443", "nope", "198.51.100.9", "203.0.113.7"},
-		{"missing secret ignored", "203.0.113.7:443", "", "198.51.100.9", "203.0.113.7"},
-		// 头里的 IP 是垃圾值: 退回对端, 宁可记成代理 IP 也不记错值
-		{"correct secret with garbage X-Real-IP falls back", "203.0.113.7:443", "gateway-secret-1", "not-an-ip", "203.0.113.7"},
+		{"direct ignores header", "203.0.113.7:443", "", []string{"198.51.100.9"}, "203.0.113.7", false, false},
+		{"direct allowlisted", "198.51.100.9:443", "", nil, "198.51.100.9", false, true},
+		{"untrusted loopback direct", "[::1]:443", "", []string{"198.51.100.9"}, "::1", false, true},
+		{"trusted proxy uses IPv4", "127.0.0.1:443", "", []string{"198.51.100.9"}, "198.51.100.9", true, true},
+		{"trusted proxy uses IPv6", "10.2.3.4:443", "", []string{"2001:db8::1"}, "2001:db8::1", true, true},
+		{"trusted proxy with blocked client", "10.2.3.4:443", "", []string{"203.0.113.7"}, "203.0.113.7", true, false},
+		{"trusted loopback proxy without header", "127.0.0.1:443", "", nil, "", true, false},
+		{"trusted allowlisted proxy with malformed header", "10.2.3.4:443", "", []string{"invalid"}, "", true, false},
+		{"trusted proxy with comma-separated header", "10.2.3.4:443", "", []string{"198.51.100.9, 203.0.113.7"}, "", true, false},
+		{"trusted proxy with repeated header", "10.2.3.4:443", "", []string{"198.51.100.9", "203.0.113.7"}, "", true, false},
+		{"proxied loopback does not get direct exemption", "10.2.3.4:443", "", []string{"127.0.0.1"}, "127.0.0.1", true, false},
+		{"matching gateway secret", "203.0.113.7:443", "test-secret", []string{"198.51.100.9"}, "198.51.100.9", true, true},
+		{"wrong gateway secret ignored", "203.0.113.7:443", "wrong", []string{"198.51.100.9"}, "203.0.113.7", false, false},
+		{"matching gateway secret without header", "198.51.100.9:443", "test-secret", nil, "", true, false},
+		{"matching gateway secret with malformed header", "198.51.100.9:443", "test-secret", []string{"invalid"}, "", true, false},
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			r, _ := http.NewRequest(http.MethodGet, "/", nil)
-			r.RemoteAddr = c.remoteAddr
-			if c.secret != "" {
-				r.Header.Set("X-Gateway-Secret", c.secret)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/ws", nil)
+			r.RemoteAddr = tc.remoteAddr
+			r.Header.Set("X-Gateway-Secret", tc.secret)
+			for _, ip := range tc.realIP {
+				r.Header.Add("X-Real-IP", ip)
 			}
-			if c.realIP != "" {
-				r.Header.Set("X-Real-IP", c.realIP)
+			ip, fromProxy := clientIPOf(r)
+			if ip != tc.wantIP || fromProxy != tc.fromProxy {
+				t.Fatalf("clientIPOf = (%q, %t), want (%q, %t)", ip, fromProxy, tc.wantIP, tc.fromProxy)
 			}
-			if got := clientIPOf(r); got != c.want {
-				t.Fatalf("clientIPOf(addr=%s, secret=%q, xri=%q) = %s, want %s", c.remoteAddr, c.secret, c.realIP, got, c.want)
+			if allowed := serverIPAllowedWithLoopback(ip, !fromProxy); allowed != tc.allowed {
+				t.Fatalf("allowIP = %t, want %t", allowed, tc.allowed)
+			}
+			if !tc.allowed {
+				w := httptest.NewRecorder()
+				serveWs(nil, w, r)
+				if w.Code != http.StatusForbidden {
+					t.Fatalf("serveWs status = %d, want %d", w.Code, http.StatusForbidden)
+				}
 			}
 		})
 	}
 
-	// 服务端未配置密钥: 通道关闭, 即使客户端带了同名头也不认
-	conf.SetRouterConfig(&conf.Router{Websocket: conf.Websocket{Server: conf.WsServer{}}})
-	r, _ := http.NewRequest(http.MethodGet, "/", nil)
-	r.RemoteAddr = "203.0.113.7:443"
-	r.Header.Set("X-Gateway-Secret", "gateway-secret-1")
+	// 不配置白名单时，未知真实 IP 不额外限制 WebSocket 接入。
+	conf.SetRouterConfig(&conf.Router{})
+	if !serverIPAllowedWithLoopback("", false) {
+		t.Fatal("no allowIP configured, but missing client IP was rejected")
+	}
+
+	// 不配置可信代理或网关密钥时，忽略代理请求头。
+	r := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	r.RemoteAddr = "127.0.0.1:9000"
 	r.Header.Set("X-Real-IP", "198.51.100.9")
-	if got := clientIPOf(r); got != "203.0.113.7" {
-		t.Fatalf("unconfigured secret: clientIPOf = %s, want 203.0.113.7", got)
+	r.Header.Set("X-Gateway-Secret", "test-secret")
+	if ip, fromProxy := clientIPOf(r); ip != "127.0.0.1" || fromProxy {
+		t.Fatalf("no proxy configured: clientIPOf = (%q, %t)", ip, fromProxy)
+	}
+}
+
+func TestServeWsDynamicCredentials(t *testing.T) {
+	oldConfig, oldLookup := conf.RouterConfig(), AuthLookup
+	t.Cleanup(func() {
+		conf.SetRouterConfig(oldConfig)
+		AuthLookup = oldLookup
+	})
+	conf.SetRouterConfig(&conf.Router{Websocket: conf.Websocket{Server: conf.WsServer{
+		Users: []conf.ServerUser{{User: "u"}},
+	}}})
+	priv, pub, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		dynamic   bool
+		account   conf.ServerUser
+		pass      string
+		key       string
+		wantError string
+	}{
+		{name: "dynamic account without credentials", dynamic: true, wantError: "no credentials configured"},
+		{name: "dynamic password", dynamic: true, account: conf.ServerUser{Pass: "test-password"}, pass: "test-password"},
+		{name: "dynamic single key", dynamic: true, account: conf.ServerUser{Key: pub}, key: priv},
+		{name: "dynamic key list", dynamic: true, account: conf.ServerUser{Keys: []string{pub}}, key: priv},
+		{name: "legacy static handshake unchanged"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			AuthLookup = nil
+			if tc.dynamic {
+				AuthLookup = func(_, _ string) (conf.ServerUser, bool) { return tc.account, true }
+			}
+			done := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				// 只跑鉴权阶段，客户端不会发送订阅帧。
+				serveWs(nil, w, r)
+			}))
+			defer srv.Close()
+			c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer func() {
+				c.Close()
+				<-done
+			}()
+			err = newClientHandler(c).auth("u", tc.pass, tc.key, "e@example.com", false, false)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("auth = %v, want error containing %q", err, tc.wantError)
+				}
+			} else if err != nil {
+				t.Fatalf("auth: %v", err)
+			}
+		})
 	}
 }

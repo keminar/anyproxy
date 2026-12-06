@@ -542,11 +542,12 @@ type ServerUser struct {
 type WsServer struct {
 	Listen  string          `yaml:"listen"`  //websocket 监听地址
 	Users   []ServerUser    `yaml:"users"`   //鉴权账号数组, 每条 {user, pass, disable}, 不同订阅方各用各的账号
-	AllowIP []string        `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 按真实TCP来源判定; 同时约束 websocket 订阅方接入与裸TCP转发入口(forward.listen)的来源
+	AllowIP []string        `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 同时约束 WebSocket 订阅方与裸 TCP 转发入口(forward.listen)
 	// 可信反向代理(CIDR/单IP): server 挂在 nginx 等代理后面时配置它, 此时客户端 IP
 	// 取代理覆盖写入的 X-Real-IP 头(nginx: proxy_set_header X-Real-IP $remote_addr;),
-	// allowIP 白名单与 Client.RemoteIP 都以该 IP 为准; 留空则一律按 TCP 对端判定,
-	// 请求头一律不信。注意 forward 裸 TCP 转发没有 HTTP 头可依, 仍按 TCP 对端判定。
+	// allowIP 白名单与 Client.RemoteIP 都以该 IP 为准。启用白名单时，可信代理必须
+	// 提供单个有效 IP，否则拒绝请求。未识别为可信代理时按 TCP 对端判定；
+	// forward 裸 TCP 转发也始终按 TCP 对端判定。
 	TrustedProxies []string `yaml:"trustedProxies"`
 	// 网关密钥: 请求头 X-Gateway-Secret 与它一致(constant-time 比较)时同样视为
 	// "经过可信代理"而信任 X-Real-IP, 与 trustedProxies 是"或"的关系。适合代理
