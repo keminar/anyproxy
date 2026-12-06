@@ -30,6 +30,11 @@ type Client struct {
 
 	Email string
 
+	// RemoteIP 是这条连接建立时的 TCP 对端 IP。服务端(serveWs)才赋值, 订阅方侧
+	// 保持零值。用对端地址而不是 X-Real-IP 等头部: 头部由客户端自己写, 可被伪造,
+	// 生命周期事件里把它当"这台机器从哪连过来"的证据会误导排障。
+	RemoteIP string
+
 	// 订阅特征
 	Subscribe []SubscribeMessage
 
@@ -52,7 +57,7 @@ type Client struct {
 	uplink *udpUplink
 
 	// receive 仅订阅方侧: 接收文件的配置, 供文件中继在这条连接上收文件时查
-	// receive.dir/allow(见 file_relay.go 的 onFileRelayOpen)。不要求开 directAccept——
+	// receive.dir/allow(见 file_relay.go 的 onFileRelayOpen)。不要求开 direct.accept——
 	// 中继路径不依赖 QUIC 直连那一套。
 	receive conf.ClientReceive
 

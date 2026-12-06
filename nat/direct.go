@@ -132,7 +132,7 @@ type directPeer struct {
 	waiters map[string]*probeWaiter
 	myCands []directCandidate // 最近一次收集到的本机候选, 仅用于日志
 
-	// C 侧(directAccept)。监听是按需起的: 收到服务端转来的 punch 才起, 没有活跃连接
+	// C 侧(direct.accept)。监听是按需起的: 收到服务端转来的 punch 才起, 没有活跃连接
 	// 且空闲一段后由 reapAccept 关掉并释放 socket, 所以这些字段会反复置起/置空。
 	acceptMu    sync.Mutex // 串行化 ensureAccept / stopAccept
 	listener    atomic.Pointer[quic.Listener]
@@ -147,9 +147,9 @@ type directPeer struct {
 	punchMu      sync.Mutex
 	pendingPunch map[string]*parkedPunch
 
-	// relays VPS 盲转发中继(directRelay)侧: 按 token 索引的活跃中继绑定, 每个绑定持有
+	// relays VPS 盲转发中继(direct.relay)侧: 按 token 索引的活跃中继绑定, 每个绑定持有
 	// 一个专用 UDP socket, 在 A、C 两个居民地址之间盲转发不透明 UDP 包(见 direct_relay.go)。
-	// 只有开了 directRelay 的机器会往里放东西。
+	// 只有开了 direct.relay 的机器会往里放东西。
 	relayMu sync.Mutex
 	relays  map[string]*relayBinding
 

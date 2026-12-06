@@ -239,9 +239,12 @@ websocket:
     #   tcp -> 经 websocket 转发(原有)
     #   udp -> 另起一条 UDP 中继, 全程还是 UDP(见 docs/websocket.md)
     # both 适合 RDP: 主通道 TCP 3389 + RDP 8+ 图形通道 UDP 3389, 两个监听同端口
+    # tag 随连接一起发给订阅方, 必须和对方 client.forward[].tag 字符串相等才会被接受,
+    # 和 listen 绑的端口号无关(改监听端口不用跟着改订阅端配置)
     forward:
       # - listen: "both://:2222"
       #   email: someone@example.com
+      #   tag: ssh
   # ===== 客户端(proxy侧) =====
   client:
     # ip 端口
@@ -272,22 +275,24 @@ websocket:
     subscribe:
       - key:
         val:
-    # 裸TCP端口转发目标: 收到服务端 port 入口来的连接时, dial 写死的 target
-    # 直连(direct)落地也复用这张表: 未在此映射的 port 一律拒绝
+    # 裸TCP/UDP端口转发目标: 收到服务端入口(或直连入口)带某个 tag 来的连接时, dial 写死的 target
+    # 直连(direct)落地也复用这张表: 未在此映射的 tag 一律拒绝
     forward:
-      # - port: 2222
-      #   target: 127.0.0.1:22
+      # - tag: ssh                 # 与 websocket.server.forward[].tag / direct.rules[].forward.tag 配对
+      #   target: 127.0.0.1:22     # 内网真实目标
+      #   # allowRelay: false      # 可选: 设为 false 则这条 tag 只允许直连触发, 不接受服务端B中转触发
     # ===== QUIC 直连/中继(数据不经服务端, 详见 docs/websocket.md 路径 C), 全部挂在一个 direct 块下 =====
     direct:
       # 允许别的订阅方直连本机(监听按需起, 平时不占端口); 落地目标仍受上面 forward 白名单约束
       accept: false
-      # 本机直连入口: 在 listen 起监听, 连接直接送给 email 对应的订阅方, 由对方按 forwardPort 查它的 forward
+      # 本机直连入口: 在 listen 起监听, 连接直接送给 email 对应的订阅方, 由对方按 forward.tag 查它的 forward
       # listen 可加协议前缀 tcp://(默认, 可不写) / udp:// / both://; both 适合 RDP
       # (主通道 TCP 3389 + Enhanced RDP 的 UDP 3389)
       rules:
         # - listen: "both://:13389"
-        #   email: someone@example.com
-        #   forwardPort: 3389  # 选对方 forward[] 里哪条规则, 不是内网目标端口; 对方没配这个端口就拒绝(白名单), 别人不能靠瞎填端口探到对方的其它转发目标
+        #   forward:
+        #     email: someone@example.com
+        #     tag: rdp             # 选对方 forward[] 里哪条规则(按 tag 配对), 不是内网目标端口; 对方没配这个 tag 就拒绝(白名单), 别人不能靠瞎填 tag 探到对方的其它转发目标
         #   via: relay@example.com  # 可选: 经这个 email 的公网 VPS(需开 direct.relay)盲转发到 email(最终目标 C),
         #                           # 而非直连。适用 A、C 都在受限 CGNAT 后彼此打不通、但各自能连通 VPS 的场景。
         #                           # QUIC/TLS 仍端到端在 A<->C, VPS 只盲转发不透明 UDP 包(看不到明文); C 侧要在
@@ -369,12 +374,12 @@ websocket:
   #     pass:
   #     email:
   #     forward:
-  #       - port: 2222
+  #       - tag: ssh
   #         target: 127.0.0.1:22
   #   - connect:
   #     user:
   #     pass:
   #     email:
   #     forward:
-  #       - port: 2222
+  #       - tag: rdp
   #         target: 192.168.1.10:3389

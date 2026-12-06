@@ -42,7 +42,7 @@ import (
 // QUIC/TLS 连接是 A<->C 端到端的, VPS 不终结 TLS、不解 QUIC, 全程看不到明文(见
 // docs/direct-relay-design.md)。所以这里没有任何"数据解析", 只有"按来源地址对转"。
 //
-// 与 direct_accept.go 的 C 侧 QUIC 监听是两码事: 那边 VPS(若同时开 directAccept)用共享
+// 与 direct_accept.go 的 C 侧 QUIC 监听是两码事: 那边 VPS(若同时开 direct.accept)用共享
 // 的 quic.Transport 收 QUIC; 这里每对中继各用一个独立的裸 *net.UDPConn, 互不相干。
 
 // relayBinding 一对 A-C 的中继绑定。持有专用 socket, 记住两腿(A、C)各自的候选与学到的
@@ -125,7 +125,7 @@ func (d *directPeer) onRelayOpen(msg *Message) {
 		return
 	}
 	if !d.cfg.Direct.Relay {
-		reply(DirectReady{Err: "directRelay is not enabled on this relay"})
+		reply(DirectReady{Err: "direct.relay is not enabled on this relay"})
 		return
 	}
 	// 准入检查放在 openRelay 之前: 一旦开下去就占了一个专用 UDP socket 和一轮端点探测,
@@ -245,13 +245,13 @@ func (d *directPeer) newDynamicPublicRelaySocket() (*net.UDPConn, []string, erro
 	for _, raw := range d.cfg.Direct.RelayPublic {
 		ip := net.ParseIP(strings.TrimSpace(raw))
 		if ip == nil || ip.IsUnspecified() {
-			d.logf("relay: skip invalid IP-only directRelayPublic entry %q: want a concrete IP address", raw)
+			d.logf("relay: skip invalid IP-only direct.relayPublic entry %q: want a concrete IP address", raw)
 			continue
 		}
 		ips = append(ips, ip)
 	}
 	if len(ips) == 0 {
-		return nil, nil, errors.New("no valid IP-only directRelayPublic entry configured")
+		return nil, nil, errors.New("no valid IP-only direct.relayPublic entry configured")
 	}
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{})
 	if err != nil {
@@ -275,13 +275,13 @@ func (d *directPeer) newStaticRelaySocket() (*net.UDPConn, []string, error) {
 	var order []int
 	for _, ep := range d.cfg.Direct.RelayPublic {
 		if err := checkDirectEndpoint(ep); err != nil {
-			d.logf("relay: skip invalid directRelayPublic %q: %v", ep, err)
+			d.logf("relay: skip invalid direct.relayPublic %q: %v", ep, err)
 			continue
 		}
 		_, ps, _ := net.SplitHostPort(ep)
 		port, err := strconv.Atoi(ps)
 		if err != nil {
-			d.logf("relay: skip directRelayPublic %q: bad port", ep)
+			d.logf("relay: skip direct.relayPublic %q: bad port", ep)
 			continue
 		}
 		if _, ok := byPort[port]; !ok {
@@ -290,7 +290,7 @@ func (d *directPeer) newStaticRelaySocket() (*net.UDPConn, []string, error) {
 		byPort[port] = append(byPort[port], ep)
 	}
 	if len(order) == 0 {
-		return nil, nil, errors.New("no valid directRelayPublic endpoint configured")
+		return nil, nil, errors.New("no valid direct.relayPublic endpoint configured")
 	}
 	var tried []string
 	for _, port := range order {
@@ -302,7 +302,7 @@ func (d *directPeer) newStaticRelaySocket() (*net.UDPConn, []string, error) {
 		}
 		return conn, dedupStrings(byPort[port]), nil
 	}
-	return nil, nil, fmt.Errorf("all %d configured relay port(s) busy — add more directRelayPublic entries for more concurrent pairs (%s)",
+	return nil, nil, fmt.Errorf("all %d configured relay port(s) busy — add more direct.relayPublic entries for more concurrent pairs (%s)",
 		len(order), strings.Join(tried, "; "))
 }
 

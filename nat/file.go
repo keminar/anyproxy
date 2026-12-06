@@ -1227,6 +1227,14 @@ func sendFileOverRange(conn fileConn, it fileItem, offset, length int64, tid str
 		TransferID: tid, ChunkIndex: chunkIdx, Offset: offset, TotalSize: it.size,
 		Conflict: it.conflict, ResumePart: it.resumePart,
 	}); err != nil {
+		// 对端可能已经在拒绝前写好了一条 fileReply 并断开接收方向(见 serveStream 的
+		// CancelRead): 这里 Write 因此被 reset, 报的是 QUIC 层 "stream canceled" 之类
+		// 的话, 说不清真正原因。body/trailer 两处写入失败走的也是同一套兜底, 头这一帧
+		// 不能漏掉——否则 Windows 上 STOP_SENDING 往往比 macOS 更早到, 头写入先失败,
+		// 描述性错误就丢了(见下方 peerRejectReason 的注释)。
+		if reason := peerRejectReason(conn); reason != "" {
+			return "", errors.New(reason)
+		}
 		return "", fmt.Errorf("send head: %w", err)
 	}
 

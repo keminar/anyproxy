@@ -46,6 +46,23 @@ var upgrader = websocket.Upgrader{
 	WriteBufferSize: 1024,
 }
 
+// AuthLookup 是可选的鉴权回调钩子。若非 nil，serveWs 会用它替代从全局 router 配置里
+// 查 ServerUser，让外部进程（如 cloudme-broker）能在运行时动态查库鉴权，而不必把账号
+// 写死在 router.yaml 里。
+//
+// 参数：
+//   - user：订阅方发来的 user（对 cloudme 来说是机器所属真实用户的英文名 handle，全局唯一）。
+//   - email：订阅方发来的 email，格式 "{machine_key}@{tenant_slug}"——因为同一用户可能拥有
+//     多台机器（每机一把 Ed25519 密钥），仅靠 user 无法定位到具体那一台，必须借 email 里的
+//     机器标识 + 租户标识反查该机器的公钥。
+//
+// 保持 nil 时退化为原来的配置查表行为（conf.RouterConfig().Websocket.Server.LookupUser），
+// 现有 yaml 配置方式完全不受影响。cloudme 在启动信令服务端之前把它设成查库回调即可。
+//
+// 回调返回的 ServerUser 语义与 yaml 里的一致：Key 为该账号（具体那台机器）的 Ed25519 公钥（base64），
+// 设为非空即走密钥挑战-应答鉴权（见 authByKey）；Disable=true 或未提供任何凭据时直接拒绝。
+var AuthLookup func(user, email string) (conf.ServerUser, bool)
+
 // connSeq 服务端(B)连接序号, 用于给每条连接生成一个贯穿其生命周期的日志前缀
 // (见 serveWs 的 tag), 方便在同一 email 多次重连/并发中继时把日志行对上号。
 var connSeq atomic.Uint64
@@ -141,11 +158,10 @@ func NewServer(addr *string) {
 
 // serveWs handles websocket requests from the peer.
 func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
-	// server.allowIP 白名单: 按真实 TCP 来源(r.RemoteAddr)判定, 不信可伪造的头部;
-	// 命中即拒绝, 连 upgrade 都不做。为空则不限制。
-	peerIP, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if !serverIPAllowed(peerIP) {
-		log.Printf("serveWs deny ip %s, not in websocket.server.allowIP\n", peerIP)
+	// 白名单非空时，可信代理必须提供真实客户端 IP，不能以代理地址代替。
+	clientIP, fromProxy := clientIPOf(r)
+	if !serverIPAllowedWithLoopback(clientIP, !fromProxy) {
+		log.Printf("serveWs deny ip %s, not in websocket.server.allowIP\n", clientIP)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -155,6 +171,14 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		log.Println("serveWs", err)
 		return
 	}
+
+	// 握手未完成时由当前处理函数关闭连接；成功后交给 Client 的读写循环。
+	registered := false
+	defer func() {
+		if !registered {
+			conn.Close()
+		}
+	}()
 
 	// tag 贯穿这条连接生命周期的日志前缀, 见 connSeq 的注释。
 	tag := fmt.Sprintf("#%d", connSeq.Add(1))
@@ -174,7 +198,17 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	}
 	// 先查账号再验凭据: 走哪套鉴权(密码还是密钥)由这个账号自己的配置决定, 而时钟检查
 	// 只对密码方案有意义 —— 密钥方案存在的理由正是不依赖时钟, 不能放在分支前一刀切。
-	su, found := conf.RouterConfig().Websocket.Server.LookupUser(user.User)
+	//
+	// 查账号优先走注入的 AuthLookup 钩子（cloudme-broker 的查库路径）；钩子为 nil 时
+	// 退化为从全局 router 配置查表。两者返回语义一致。
+	var su conf.ServerUser
+	var found bool
+	lookup := AuthLookup
+	if lookup != nil {
+		su, found = lookup(user.User, user.Email)
+	} else {
+		su, found = conf.RouterConfig().Websocket.Server.LookupUser(user.User)
+	}
 	if !found || su.Disable {
 		if found {
 			log.Printf("serveWs client email %s ignore, user %s is disabled\n", user.Email, user.User)
@@ -182,6 +216,12 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 			log.Printf("serveWs client email %s ignore, user is error\n", user.Email)
 		}
 		conn.WriteMessage(websocket.TextMessage, []byte("user err"))
+		return
+	}
+	// 只收紧动态账号，避免修改旧 YAML 的空密码行为。
+	if lookup != nil && len(su.Keys) == 0 && su.Key == "" && su.Pass == "" {
+		log.Printf("[%s] serveWs client email %s ignore, dynamic user %s has no credentials\n", tag, user.Email, user.User)
+		conn.WriteMessage(websocket.TextMessage, []byte("auth err: no credentials configured"))
 		return
 	}
 	if err := authClient(conn, user, su); err != nil {
@@ -204,7 +244,12 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(subscribe) == 0 {
-		if reason, ok := emptySubscribeAllowed(user); ok {
+		// 动态鉴权模式下(AuthLookup 非 nil), 连接由 broker 托管, 其连通性由 broker
+		// 而非静态 yaml 规则决定 —— 允许空订阅保持在线, 不必为了"有活干"而配
+		// forward/direct/receive。静态配置模式仍走原规则(emptySubscribeAllowed)。
+		if lookup != nil {
+			log.Printf("[%s] serveWs client email %s empty subscribe, allowed (dynamic auth)\n", tag, user.Email)
+		} else if reason, ok := emptySubscribeAllowed(user); ok {
 			log.Printf("[%s] serveWs client email %s empty subscribe, allowed for %s\n", tag, user.Email, reason)
 		} else {
 			log.Printf("[%s] serveWs client email %s ignore, subscribe is empty\n", tag, user.Email)
@@ -216,12 +261,12 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 
 	clientNum := hub.ClientCount()
 	// 注册连接
-	client := &Client{hub: hub, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag}
+	client := &Client{hub: hub, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP}
 	client.hub.register <- client
+	registered = true
 	clientNum++ //这里不用len计算是因为chan异步不确认谁先执行
 
-	remote := getIPAdress(r, []string{"X-Real-IP"})
-	log.Printf("[%s] serveWs client email %s user %s ip %s connected, subscribe %v, total client nums %d\n", tag, user.Email, user.User, remote, subscribe, clientNum)
+	log.Printf("[%s] serveWs client email %s user %s ip %q connected, subscribe %v, total client nums %d\n", tag, user.Email, user.User, clientIP, subscribe, clientNum)
 
 	go client.writePump()
 	go client.serverReadPump()
@@ -234,12 +279,12 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 // 要干"的场景, 缺了任何一种服务端都会一直拒绝:
 //  1. isForwardEmail: 该 email 是某条 server.forward 规则的目标(仅走裸TCP转发),
 //     这是服务端自己的配置, 不需要客户端声明什么。
-//  2. user.Direct: 该订阅方参与 QUIC 直连(配了 directAccept 或 direct[]) —— 直连
-//     的入口在订阅方自己机器上, 服务端不需要配 server.forward, 订阅方也不需要头部
-//     订阅规则, 不放行的话直连双方都会卡在这一步连不上。
+//  2. user.Direct: 该订阅方参与 QUIC 直连(配了 direct.accept 或 direct.rules[]) ——
+//     直连的入口在订阅方自己机器上, 服务端不需要配 server.forward, 订阅方也不需要
+//     头部订阅规则, 不放行的话直连双方都会卡在这一步连不上。
 //  3. user.Receive: 该订阅方配了 websocket.client.receive.dir, 可能被别人用
 //     -send/-recv 中继(relay)方式收发文件——中继要靠服务端从 hub 按 email 查到这条
-//     连接, 不要求配 directAccept, 不放行的话 receive 永远收不到任何东西。
+//     连接, 不要求配 direct.accept, 不放行的话 receive 永远收不到任何东西。
 //
 // 三者都没有的连接才是真的"什么都不做"——继续放行的话服务端也无法把它路由给任何
 // 请求方, 保留这条连接纯属陪跑。
@@ -260,10 +305,75 @@ func emptySubscribeAllowed(user AuthMessage) (reason string, ok bool) {
 	return strings.Join(reasons, ","), true
 }
 
-// getIPAdress 客户端IP
+// trustedProxyIP 判断这次握手的 TCP 直连对端是否是 websocket.server.trustedProxies
+// 配置里的可信反向代理。列表为空则不存在可信代理, 一律按 TCP 对端当客户端。
+// loopback 不隐式可信: 服务器本机的任何进程都能连上来并伪造 X-Real-IP, 必须显式
+// 配置进 trustedProxies 才算数。
+func trustedProxyIP(ip string) bool {
+	trusted := conf.RouterConfig().Websocket.Server.TrustedProxies
+	if len(trusted) == 0 {
+		return false
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return false
+	}
+	for _, p := range trusted {
+		if ipInCIDR(parsed, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIPOf 解析这次 websocket 握手的"客户端 IP", serveWs 的 allowIP 白名单与
+// Client.RemoteIP(进而连接事件记录的来源 IP)都以它为准。判定"这次连接是否经过
+// 可信代理"有两条等价通道, 命中任一即认 X-Real-IP:
+//   - TCP 对端命中 trustedProxies(CIDR/单IP);
+//   - 请求头 X-Gateway-Secret 与 websocket.server.trustedProxySecret 一致
+//     (constant-time 比较), 适合代理 IP 不可控(云 LB/容器)的场景。
+//
+// 两条通道都要求代理**覆盖写入** X-Real-IP(nginx: proxy_set_header X-Real-IP
+// $remote_addr;), 且只接受一个有效 IP。头缺失或无效时 IP 为空，不以代理地址
+// 代替；配置了 allowIP 就会拒绝。两条通道都未命中时一律按 TCP 对端判断，
+// 不信请求头（回环也不隐式可信）。不采用 X-Forwarded-For。
+//
+// 安全前提: secret 通道挡不住"直连后端"的伪造 —— 攻击者直连时 secret 和
+// X-Real-IP 两个头都能自己带, 所以配了 trustedProxySecret 的部署必须保证后端
+// 端口只有代理可达(loopback/防火墙); CIDR 通道没有这个前提, 直连天然免疫。
+func clientIPOf(r *http.Request) (ip string, fromProxy bool) {
+	peerIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if !trustedProxyIP(peerIP) && !proxySecretOK(r.Header.Get("X-Gateway-Secret")) {
+		return peerIP, false
+	}
+	values := r.Header.Values("X-Real-IP")
+	if len(values) == 1 {
+		ip := strings.TrimSpace(values[0])
+		if net.ParseIP(ip) != nil {
+			return ip, true
+		}
+	}
+	return "", true
+}
+
+// proxySecretOK 判断请求头里的网关密钥是否与 websocket.server.trustedProxySecret
+// 一致。服务端未配置时恒 false(通道关闭); 比较用 constant-time, 防逐字节爆破。
+func proxySecretOK(given string) bool {
+	want := conf.RouterConfig().Websocket.Server.TrustedProxySecret
+	if want == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(given), []byte(want)) == 1
+}
+
 // serverIPAllowed 判断接入 websocket 服务端的客户端 IP 是否在 server.allowIP 内。
 // 为空则不限制; loopback(本机自连) 始终放行; 支持 CIDR 与单 IP。
 func serverIPAllowed(ip string) bool {
+	return serverIPAllowedWithLoopback(ip, true)
+}
+
+// 只有 TCP 直连的回环地址可以免查白名单；代理转交的地址必须匹配配置。
+func serverIPAllowedWithLoopback(ip string, allowLoopback bool) bool {
 	allows := conf.RouterConfig().Websocket.Server.AllowIP
 	if len(allows) == 0 {
 		return true
@@ -272,7 +382,7 @@ func serverIPAllowed(ip string) bool {
 	if parsed == nil {
 		return false
 	}
-	if parsed.IsLoopback() {
+	if allowLoopback && parsed.IsLoopback() {
 		return true
 	}
 	for _, p := range allows {
@@ -299,33 +409,21 @@ func ipInCIDR(ip net.IP, cidr string) bool {
 	return false
 }
 
-func getIPAdress(req *http.Request, head []string) string {
-	var ipAddress string
-	// X-Forwarded-For容易被伪造,最好不用
-	if len(head) == 0 {
-		head = []string{"X-Real-IP"}
-	}
-	for _, h := range head {
-		for _, ip := range strings.Split(req.Header.Get(h), ",") {
-			ip = strings.TrimSpace(ip)
-			realIP := net.ParseIP(ip)
-			if realIP != nil {
-				ipAddress = ip
-			}
-		}
-	}
-	if len(ipAddress) == 0 {
-		ipAddress, _, _ = net.SplitHostPort(req.RemoteAddr)
-	}
-	return ipAddress
-}
-
 // authClient 校验一条订阅方的凭据。两套方案二选一, 由服务端上这个账号配了 key 还是
 // pass 决定: 配了 key 就只认密钥, 否则只认密码。配错的一方要能从回包看出是哪种不匹配,
 // 否则现象只是"连不上"。
 //
 // 失败时原因已经回给对端, 返回的 error 只用于服务端日志。
 func authClient(conn *websocket.Conn, user AuthMessage, su conf.ServerUser) error {
+	// Keys(多把)是 cloudme-broker 注入的活凭据集合, 优先于 yaml 里的单把 Key。
+	if len(su.Keys) > 0 {
+		if !user.KeyAuth {
+			conn.WriteMessage(websocket.TextMessage, []byte(
+				"auth err: server expects key auth for this user, please set websocket.client.key"))
+			return fmt.Errorf("user %s is key-auth, but client sent a password token", user.User)
+		}
+		return authByKeys(conn, user, su.Keys)
+	}
 	if su.Key != "" {
 		if !user.KeyAuth {
 			conn.WriteMessage(websocket.TextMessage, []byte(
@@ -378,6 +476,15 @@ func authByPass(conn *websocket.Conn, user AuthMessage, pass string) error {
 // authByKey 密钥方案: 服务端发一次性随机数, 客户端用私钥签名, 服务端用配置里的公钥验签。
 // 随机数只用一次, 防重放不靠时间戳, 所以这条路径完全不看时钟。
 func authByKey(conn *websocket.Conn, user AuthMessage, pubKey string) error {
+	return authByKeys(conn, user, []string{pubKey})
+}
+
+// authByKeys 是多把公钥版本: 挑战只发一次、签名只收一次, 然后拿候选公钥逐把验签。
+//
+// 为什么可以只发一次挑战: 挑战值与被验的是同一段字节, 换的只是"用哪把公钥解"。
+// 一个账号名下有多台机器各自生成密钥对时(cloudme 的一人多钥), 只有这样才能让
+// 任何一台都能连上, 而不是"必须跟最早那把一致"。
+func authByKeys(conn *websocket.Conn, user AuthMessage, pubKeys []string) error {
 	challengeB64, challenge, err := newAuthChallenge()
 	if err != nil {
 		conn.WriteMessage(websocket.TextMessage, []byte("auth err: server failed to create challenge"))
@@ -395,9 +502,17 @@ func authByKey(conn *websocket.Conn, user AuthMessage, pubKey string) error {
 	if err != nil {
 		return fmt.Errorf("read signature: %w", err)
 	}
-	if err := verifyChallenge(pubKey, challenge, sig.Signature); err != nil {
-		conn.WriteMessage(websocket.TextMessage, []byte("key err: "+err.Error()))
-		return fmt.Errorf("key auth failed: %w", err)
+	var lastErr error
+	for _, pubKey := range pubKeys {
+		if err := verifyChallenge(pubKey, challenge, sig.Signature); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
 	}
-	return nil
+	if lastErr == nil {
+		lastErr = errors.New("no public key configured for this user")
+	}
+	conn.WriteMessage(websocket.TextMessage, []byte("key err: "+lastErr.Error()))
+	return fmt.Errorf("key auth failed: %w", lastErr)
 }

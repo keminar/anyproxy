@@ -219,7 +219,7 @@ func (d *directPeer) ensureParallelSessions(r conf.ClientDirect, n int) ([]*dire
 func (d *directPeer) newDirectSession(r conf.ClientDirect) (*directSession, error) {
 	route := sessionRouteForRule(r)
 	// A 侧也需要自己的 socket: QUIC 从它拨出去, 它的端点还要报给服务端, 好让 C 朝它
-	// 打洞。没开 directAccept 的机器在这里按需建一个; 开了的复用监听那一个。
+	// 打洞。没开 direct.accept 的机器在这里按需建一个; 开了的复用监听那一个。
 	tr, err := d.ensureTransport()
 	if err != nil {
 		return nil, fmt.Errorf("prepare local udp socket: %w", err)

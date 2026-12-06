@@ -224,12 +224,12 @@ type ClientDirect struct {
 	Listen  string              `yaml:"listen"`  //本机入口监听地址, 可带协议前缀, 如 ":13389"、"both://:13389"
 	Forward DirectForwardTarget `yaml:"forward"` //连去哪个订阅方、用它的哪条 forward 规则(见 DirectForwardTarget)
 
-	// Via 经这个 email 对应的订阅方(一台公网 VPS, 需开 directRelay)做**盲转发中继**到
+	// Via 经这个 email 对应的订阅方(一台公网 VPS, 需开 direct.relay)做**盲转发中继**到
 	// Forward.Email(最终目标 C): A、C 各自和 VPS 打洞, QUIC/TLS 仍在 A<->C 端到端, VPS 只在
 	// 传输层盲转发不透明 UDP 包(看不到明文)。留空=直连 C(现状, 不经任何中继)。
 	//
 	// 适用 A、C 都在受限 CGNAT 后、彼此直连打不通、但各自能连通公网 VPS 的场景。VPS 无需为每对
-	// A-C 配 forward/direct/receive.allow, 只需一个 directRelay 总开关。详见
+	// A-C 配 forward/direct/receive.allow, 只需一个 direct.relay 总开关。详见
 	// docs/direct-relay-design.md。
 	Via string `yaml:"via"`
 }
@@ -527,15 +527,34 @@ type ServerUser struct {
 	// 相比密码的两个好处: 鉴权走挑战-应答, 不依赖两端时钟同步(密码方案的 token 带
 	// 时间戳, 时差超限即连不上); 服务端只存公钥, 配置泄露也无法用于登录。
 	Key     string `yaml:"key"`
-	Disable bool   `yaml:"disable"` //true 时该账号停用: 鉴权直接拒绝, 不用删配置/改密码就能临时停掉某个订阅端
+	// Keys 是同一账号可用的**多把** Ed25519 公钥(base64)。它只由程序注入
+	// (cloudme-broker 从库里取"这个用户登记过的全部钥匙"), 不从 yaml 读: 配置
+	// 文件表达的是"这个文件里写死的一把", 而动态鉴权模式下钥匙是活的, 随时
+	// 可能在控制台被加一把或删一把。
+	//
+	// 与 Key 的关系: Keys 非空时优先用它(逐把验签, 任意一把匹配即通过), Key 只
+	// 为静态 yaml 配置和旧调用方保留。两者都空则这个账号没有可用凭据。
+	Keys    []string `yaml:"-"`
+	Disable bool     `yaml:"disable"` //true 时该账号停用: 鉴权直接拒绝, 不用删配置/改密码就能临时停掉某个订阅端
 }
 
 // WsServer 服务端(tunnel侧)websocket配置。配了 server.listen 才起服务。
 type WsServer struct {
 	Listen  string          `yaml:"listen"`  //websocket 监听地址
 	Users   []ServerUser    `yaml:"users"`   //鉴权账号数组, 每条 {user, pass, disable}, 不同订阅方各用各的账号
-	AllowIP []string        `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 按真实TCP来源判定; 同时约束 websocket 订阅方接入与裸TCP转发入口(forward.listen)的来源
-	Forward []ServerForward `yaml:"forward"` //裸TCP端口转发入口(见 ServerForward)
+	AllowIP []string        `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 同时约束 WebSocket 订阅方与裸 TCP 转发入口(forward.listen)
+	// 可信反向代理(CIDR/单IP): server 挂在 nginx 等代理后面时配置它, 此时客户端 IP
+	// 取代理覆盖写入的 X-Real-IP 头(nginx: proxy_set_header X-Real-IP $remote_addr;),
+	// allowIP 白名单与 Client.RemoteIP 都以该 IP 为准。启用白名单时，可信代理必须
+	// 提供单个有效 IP，否则拒绝请求。未识别为可信代理时按 TCP 对端判定；
+	// forward 裸 TCP 转发也始终按 TCP 对端判定。
+	TrustedProxies []string `yaml:"trustedProxies"`
+	// 网关密钥: 请求头 X-Gateway-Secret 与它一致(constant-time 比较)时同样视为
+	// "经过可信代理"而信任 X-Real-IP, 与 trustedProxies 是"或"的关系。适合代理
+	// IP 不可控(云 LB/容器)的场景; 启用时必须保证后端端口只有代理可达(loopback/
+	// 防火墙), 否则直连者可以自带 secret 和 X-Real-IP 两个头伪造。留空不启用。
+	TrustedProxySecret string          `yaml:"trustedProxySecret"`
+	Forward            []ServerForward `yaml:"forward"` //裸TCP端口转发入口(见 ServerForward)
 }
 
 // LookupUser 按订阅方发来的 user 查 users 里的账号。found=false 表示查无此人;
@@ -590,11 +609,13 @@ type WsClient struct {
 
 	// SendRecvOnly true 时强制这条 client 配置只用来给 -send/-recv 命令行取凭证
 	// (以及生成/持久化上面的 UUID), 常驻的 anyproxy 进程不会为它发起 websocket 连接
-	// ——哪怕下面 subscribe/forward/direct/receive 配了其中几项也照样跳过。
+	// ——哪怕下面 subscribe/forward/direct.rules/direct.accept/direct.relay/receive.dir
+	// 配了其中几项也照样跳过。
 	//
-	// 这是个显式的强制开关, 不是必须品: subscribe/forward/direct/receive.dir 全都
-	// 没配的常见情况(这条 client 块本来就只是给 -send/-recv 用)不需要手动开它——
-	// 常驻进程会自动判断出"这条配置没什么可连的"而跳过, 见 WantsPersistentConnect。
+	// 这是个显式的强制开关, 不是必须品: subscribe/forward/direct.rules/direct.accept/
+	// direct.relay/receive.dir 全都没配的常见情况(这条 client 块本来就只是给
+	// -send/-recv 用)不需要手动开它——常驻进程会自动判断出"这条配置没什么可连的"而
+	// 跳过, 见 WantsPersistentConnect。
 	// 留着这个字段是为了那种"配了其中一项、但仍然只想给 -send/-recv 用"的少见场景
 	// (比如先写好 forward 打算以后再启用)。
 	SendRecvOnly bool `yaml:"sendRecvOnly"`
@@ -623,10 +644,13 @@ func (w Websocket) ClientList() []WsClient {
 // websocket 连接。
 //
 // 与服务端 emptySubscribeAllowed(nat/conn.go) 呼应: 服务端只在 subscribe/forward/
-// direct/receive 这几种"确实有事可干"的情况下才放行空订阅, 三者都没有的连接连上去
-// 也只会被以"subscribe is empty"反复拒绝、断开、重连——不如干脆不发起, 省得常驻
-// 进程空转、服务端日志跟着刷屏。Forward 是服务端自己的配置(见 isForwardEmail), 客户
-// 端这边看不到、也判断不了, 因此不参与这里的判断, 只看客户端自己能决定的四项。
+// direct(accept/relay/rules)/receive.dir 这种"确实有事可干"的情况下才放行空订阅,
+// 这些都没配的连接连上去也只会被以"subscribe is empty"反复拒绝、断开、重连——不如
+// 干脆不发起, 省得常驻进程空转、服务端日志跟着刷屏。Forward 列表本身不是判断依据
+// (客户端的 forward 只是自己想落地的目标, 服务端是否真把它当 forward 放行由服务端
+// 决定, 见 isForwardEmail), 但配置了 forward 仍视为"有事可干"以避免误跳过。这里看
+// 的是客户端自己能决定的几项: subscribe / forward / direct.rules / direct.accept /
+// direct.relay / receive.dir。
 //
 // SendRecvOnly 是显式的强制开关: 即便配了下面任意一项(比如同时想留一份 subscribe
 // 供以后用), 只要开着它就总是跳过——用于"这条配置现在只想给 -send/-recv 用"的场景,

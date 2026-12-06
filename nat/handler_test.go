@@ -38,8 +38,8 @@ func TestConnectServerRefusesIncompleteEntry(t *testing.T) {
 
 // TestConnectServerSkipsWithoutPersistentReason 一条完整(connect/user/email 齐全)
 // 但没什么理由让常驻进程为它保持连接的配置不该真去拨号——要么是自动判断出
-// subscribe/forward/direct/directAccept/receive.dir 全是空的(见
-// conf.WsClient.WantsPersistentConnect), 要么是显式开了 sendRecvOnly 强制跳过。
+// subscribe/forward/direct.rules/direct.accept/direct.relay/receive.dir 全是空的
+// (见 conf.WsClient.WantsPersistentConnect), 要么是显式开了 sendRecvOnly 强制跳过。
 // 两种都该走提前 return, 而不是真去拨一个不可能连通的地址、卡进重连循环。
 func TestConnectServerSkipsWithoutPersistentReason(t *testing.T) {
 	cases := []struct {

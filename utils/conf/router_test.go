@@ -390,9 +390,10 @@ func TestWsServerLookupUser(t *testing.T) {
 }
 
 // TestWsClientWantsPersistentConnect 常驻进程该不该为一条 client 配置发起连接:
-// subscribe/forward/direct/directAccept/receive.dir 任意一项非空就该连(服务端也会
-// 因为同一项放行空订阅, 见 nat/conn.go emptySubscribeAllowed); 全空则不该连——连了
-// 也只会被服务端一直拒绝。SendRecvOnly 是显式的强制跳过, 不管其它项配没配都优先生效。
+// subscribe/forward/direct.rules/direct.accept/direct.relay/receive.dir 任意一项非空
+// 就该连(服务端也会因为同一项放行空订阅, 见 nat/conn.go emptySubscribeAllowed); 全空
+// 则不该连——连了也只会被服务端一直拒绝。SendRecvOnly 是显式的强制跳过, 不管其它项
+// 配没配都优先生效。
 func TestWsClientWantsPersistentConnect(t *testing.T) {
 	cases := []struct {
 		name string
@@ -404,6 +405,7 @@ func TestWsClientWantsPersistentConnect(t *testing.T) {
 		{"forward", WsClient{Forward: []ClientForward{{Tag: "ssh", Target: "127.0.0.1:22"}}}, true},
 		{"direct rule", WsClient{Direct: DirectSettings{Rules: []ClientDirect{{Listen: ":1", Forward: DirectForwardTarget{Email: "a@example.com", Tag: "1"}}}}}, true},
 		{"direct.accept", WsClient{Direct: DirectSettings{Accept: true}}, true},
+		{"direct.relay", WsClient{Direct: DirectSettings{Relay: true}}, true},
 		{"receive.dir", WsClient{Receive: ClientReceive{Dir: "/data"}}, true},
 		{"sendRecvOnly alone", WsClient{SendRecvOnly: true}, false},
 		{"sendRecvOnly overrides forward", WsClient{SendRecvOnly: true, Forward: []ClientForward{{Tag: "ssh", Target: "127.0.0.1:22"}}}, false},

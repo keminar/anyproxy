@@ -65,7 +65,7 @@ func fileRelayTestClient(t *testing.T, connect, user, pass, email, uuid string, 
 	return s
 }
 
-// 端到端: A 经 B 中继把文件发给 C, 不打洞、不需要 C 开 directAccept。
+// 端到端: A 经 B 中继把文件发给 C, 不打洞、不需要 C 开 direct.accept。
 func TestFileRelayEndToEnd(t *testing.T) {
 	connect := fileRelayTestServer(t, []conf.ServerUser{
 		{User: "a", Pass: testPassA},
