@@ -85,3 +85,39 @@ func TestClientLifecycleConnID(t *testing.T) {
 		t.Fatalf("other Hub disconnect ID = %d, want %d", got, otherID)
 	}
 }
+
+func TestHubDisconnectExactConnection(t *testing.T) {
+	h := newHub()
+	events := make(chan ClientLifecycleEvent, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.runWithLifecycle(func(event ClientLifecycleEvent) { events <- event })
+	}()
+	defer func() {
+		close(h.register)
+		<-done
+	}()
+	register := func() (*Client, uint64) {
+		client := &Client{hub: h, Email: "machine@example", send: make(chan *Message), registered: make(chan struct{})}
+		h.register <- client
+		<-client.registered
+		return client, (<-events).ConnID
+	}
+	old, oldID := register()
+	newer, _ := register()
+	if got := len(h.Clients()); got != 2 {
+		t.Fatalf("registered %d connections, want 2", got)
+	}
+	h.Disconnect(old)
+	h.Disconnect(old) // the reader or a concurrent recheck can clean up again
+	if event := <-events; event.Kind != "disconnect" || event.ConnID != oldID {
+		t.Fatalf("disconnect event = %+v", event)
+	}
+	if len(events) != 0 {
+		t.Fatal("duplicate disconnect event")
+	}
+	if _, ok := <-old.send; ok || h.ClientCount() != 1 || h.GetClientByEmail(old.Email) != newer {
+		t.Fatal("disconnect did not remove exactly the requested connection")
+	}
+}

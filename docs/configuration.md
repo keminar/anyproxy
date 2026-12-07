@@ -4,6 +4,10 @@
 
 `default` 与 `hosts` 支持热加载（`watcher: true` 时改文件即生效），其余项需重启。
 
+配置必须是一个 YAML 文档。未知或重复字段、类型错误、非法 ACL 条目或无效的目标策略会导致整次加载被拒绝；热加载失败时保留上一份有效配置。显式保留空白名单仍表示不限制。
+
+HTTP 请求在进入普通转发或 WebSocket 转发之前均执行来源白名单。订阅端本地代理按自身配置复核最终目的地；直连只拨已检查的数字地址。如果将 DNS 或出站连接交给外部代理，需在该代理的出口配置目标 ACL。
+
 本页按配置段逐项说明。路由语义（`target`/`proxy`/`match`/`dns` 等）的细节见 [routing.md](routing.md)；TUN/bypass/loopGuard 见 [tun-features.md](tun-features.md) 与 [multi-instance-loop.md](multi-instance-loop.md)。
 
 ## 顶层

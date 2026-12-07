@@ -104,9 +104,12 @@ func dialForCreate(c *Client, msg *Message) (*net.TCPConn, error) {
 	if msg.Type == ConnTCP {
 		target, ok := c.forward[msg.Tag]
 		if !ok {
+			log.Printf("nat_forward_local_dial server=%q forward_id=%d entry_tag=%q result=no-target", c.tag, msg.ID, msg.Tag)
 			return nil, fmt.Errorf("no forward target for entry tag %q", msg.Tag)
 		}
+		start := time.Now()
 		conn, err = bypassDial("tcp", target, 5*time.Second)
+		log.Printf("nat_forward_local_dial server=%q forward_id=%d entry_tag=%q target=%q dial_elapsed=%s err=%v", c.tag, msg.ID, msg.Tag, target, time.Since(start), err)
 		if err == nil {
 			log.Println(trace.ID(msg.ID), c.tag, fmt.Sprintf("local tcp forward connecting to %s (entry tag %q)", target, msg.Tag))
 		}

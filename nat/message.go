@@ -3,6 +3,7 @@ package nat
 import (
 	"bytes"
 	"encoding/gob"
+	"time"
 )
 
 // METHOD_CREATE 创建连接命令
@@ -76,6 +77,13 @@ type Message struct {
 	// 承载拒绝/关闭原因(可为空), 两种用法按 Method 互斥, 不会混淆(见 Bridge.CloseReason)。
 	Body []byte
 	Tag  string //仅 METHOD_CREATE 用: 服务端裸TCP入口的 forward tag, 订阅方据此查固定 target
+
+	// queuedAt is local to the send queue and is not encoded by gob.
+	queuedAt time.Time
+}
+
+func (m *Message) isTCPForwardMessage() bool {
+	return m.Type == ConnTCP && (m.Method == "" || m.Method == METHOD_CREATE || m.Method == METHOD_CLOSE)
 }
 
 // CMessage 普通消息体的复合类型，标记要向哪个Client发送

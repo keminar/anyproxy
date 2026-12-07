@@ -290,6 +290,13 @@ func (that *httpStream) badRequest(err error) {
 }
 
 func (that *httpStream) response() error {
+	cfg := conf.RouterConfig()
+	tunnel := newTunnel(that.req)
+	host := findHost(cfg, that.req.DstName, "")
+	if err := tunnel.authorizeIngress(cfg, host); err != nil {
+		return err
+	}
+
 	specialHeader := "Anyproxy-Action"
 	if config.DebugLevel >= config.LevelDebug {
 		log.Println(trace.ID(that.req.ID), "nat server status:", nat.Eable(), ",special header:", that.Header.Get(specialHeader))
@@ -298,7 +305,7 @@ func (that *httpStream) response() error {
 		if that.Header.Get(specialHeader) == "websocket" {
 			that.Header.Del(specialHeader)
 			tunnel := newWsTunnel(that.req, that.Header)
-			if tunnel.getTarget(that.req.DstName) {
+			if that.req.DstName != "" && getString(host.Target, cfg.Default.Target, "auto") != "deny" {
 				// 先将请求头部发出
 				tunnel.buffer.Write([]byte(fmt.Sprintf("%s\r\n", that.FirstLine)))
 				that.Header.Write(tunnel.buffer)
@@ -314,10 +321,9 @@ func (that *httpStream) response() error {
 			}
 		}
 	}
-	tunnel := newTunnel(that.req)
 	if that.Method == "CONNECT" {
 		that.showIP("CONNECT")
-		err := tunnel.handshake(protoHTTPS, that.req.DstName, "", that.req.DstPort)
+		err := tunnel.handshakeAuthorized(cfg, host, protoHTTPS, that.req.DstName, "", that.req.DstPort)
 		if err != nil {
 			log.Println(trace.ID(that.req.ID), "handshake err", err.Error())
 			return err
@@ -332,7 +338,7 @@ func (that *httpStream) response() error {
 		tunnel.transfer(-1)
 	} else {
 		that.showIP("HTTP")
-		err := tunnel.handshake(protoHTTP, that.req.DstName, "", that.req.DstPort)
+		err := tunnel.handshakeAuthorized(cfg, host, protoHTTP, that.req.DstName, "", that.req.DstPort)
 		if err != nil {
 			log.Println(trace.ID(that.req.ID), "handshake err", err.Error())
 			return err

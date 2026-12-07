@@ -61,6 +61,12 @@ type Hub struct {
 
 	// Unregister requests from clients.
 	unregister chan *Client
+	disconnect chan disconnectRequest
+}
+
+type disconnectRequest struct {
+	client *Client
+	done   chan struct{}
 }
 
 func newHub() *Hub {
@@ -69,6 +75,7 @@ func newHub() *Hub {
 		broadcast:  make(chan *CMessage),
 		register:   make(chan *Client),
 		unregister: make(chan *Client),
+		disconnect: make(chan disconnectRequest),
 		clients:    make(map[*Client]uint64),
 	}
 }
@@ -93,6 +100,26 @@ func (h *Hub) runWithLifecycle(hook func(ClientLifecycleEvent)) {
 			At:       time.Now(),
 		})
 	}
+	remove := func(client *Client, force bool) {
+		h.mu.Lock()
+		id, ok := h.clients[client]
+		if ok {
+			delete(h.clients, client)
+		}
+		n := len(h.clients)
+		h.mu.Unlock()
+		if force && client.conn != nil {
+			// Close the socket itself: closing send alone can drain queued frames first.
+			client.conn.Close()
+		}
+		if ok {
+			close(client.send)
+			client.quietLog("[%s] client email %s disconnected, total client nums %d\n", client.tag, client.Email, n)
+			emit("disconnect", client, id)
+			// Tear down file relay routes even if the reader hasn't stopped yet.
+			fileRelay.clientGone(client)
+		}
+	}
 	for {
 		select {
 		case client, ok := <-h.register:
@@ -108,24 +135,14 @@ func (h *Hub) runWithLifecycle(hook func(ClientLifecycleEvent)) {
 			h.clients[client] = id
 			h.mu.Unlock()
 			emit("connect", client, id)
+			if client.registered != nil {
+				close(client.registered)
+			}
 		case client := <-h.unregister:
-			h.mu.Lock()
-			id, ok := h.clients[client]
-			if ok {
-				delete(h.clients, client)
-			}
-			n := len(h.clients)
-			h.mu.Unlock()
-			if ok {
-				close(client.send)
-				client.quietLog("[%s] client email %s disconnected, total client nums %d\n", client.tag, client.Email, n)
-				emit("disconnect", client, id)
-				// 拆掉这个 Client 牵涉到的文件中继路由(如果有): 不拆的话另一端的
-				// msgPipe 会在 Read() 上无限期挂着, 表现就是"传输莫名其妙卡住"。
-				// 这个 Hub 类型两处角色(B 的 ServerHub、订阅方自己的本地 hub)共用
-				// 同一份代码, 但路由表只会在 B 上有条目, 订阅方侧调用是无操作的空查。
-				fileRelay.clientGone(client)
-			}
+			remove(client, false)
+		case request := <-h.disconnect:
+			remove(request.client, true)
+			close(request.done)
 		case cmessage := <-h.broadcast:
 			if config.DebugLevel >= config.LevelDebug {
 				log.Println("client nums", h.ClientCount())
@@ -151,8 +168,15 @@ func (h *Hub) runWithLifecycle(hook func(ClientLifecycleEvent)) {
 				if client != cmessage.client {
 					continue
 				}
+				message := cmessage.message
+				if client.traceForwardWrites && message.isTCPForwardMessage() {
+					// The timestamp belongs to this delivery, not the caller's message.
+					queued := *message
+					queued.queuedAt = time.Now()
+					message = &queued
+				}
 				select {
-				case client.send <- cmessage.message:
+				case client.send <- message:
 					err = nil
 					break Exit
 				default: // 当send chan写不进时会走进default，防止某一个send卡着影响整个系统
@@ -171,6 +195,26 @@ func (h *Hub) runWithLifecycle(hook func(ClientLifecycleEvent)) {
 			cmessage.signal(err)
 		}
 	}
+}
+
+// Clients returns a snapshot of the currently registered clients. Callers must
+// treat the Client fields as read-only and perform I/O outside the hub lock.
+func (h *Hub) Clients() []*Client {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	clients := make([]*Client, 0, len(h.clients))
+	for client := range h.clients {
+		clients = append(clients, client)
+	}
+	return clients
+}
+
+// Disconnect removes and closes this exact connection, not a later connection
+// with the same identity. It waits for the hub to complete the removal.
+func (h *Hub) Disconnect(client *Client) {
+	done := make(chan struct{})
+	h.disconnect <- disconnectRequest{client: client, done: done}
+	<-done
 }
 
 // ClientCount 目前登记着的客户端数量, 仅供日志/统计用。

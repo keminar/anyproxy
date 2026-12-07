@@ -30,6 +30,10 @@ type Client struct {
 
 	Email string
 
+	// AuthData is immutable application-owned admission data for this connection.
+	AuthData   any
+	registered chan struct{} // optional acknowledgement for admission-controlled registration
+
 	// RemoteIP 是这条连接建立时的 TCP 对端 IP。服务端(serveWs)才赋值, 订阅方侧
 	// 保持零值。用对端地址而不是 X-Real-IP 等头部: 头部由客户端自己写, 可被伪造,
 	// 生命周期事件里把它当"这台机器从哪连过来"的证据会误导排障。
@@ -75,6 +79,9 @@ type Client struct {
 	// 服务端和常驻订阅端是有用的运行记录, 在一条"传完就退"的命令里只是噪音, 而且
 	// 恰好夹在进度和结果之间。
 	quiet bool
+
+	// Enable outbound TCP-forward timing on the server side only.
+	traceForwardWrites bool
 }
 
 // quietLog 按 quiet 决定这条运行日志打不打。
@@ -118,6 +125,31 @@ func (c *Client) uplinkOf() *udpUplink {
 	return c.uplink
 }
 
+const slowForwardWrite = 200 * time.Millisecond
+
+// Log all CREATE writes and failures; sample slow data writes per WS connection.
+func (c *Client) logForwardWrite(m *Message, stage string, queueWait, writeElapsed time.Duration, queueDepth, encodedBytes int, err error, lastSlowDataLog *time.Time) {
+	if m.queuedAt.IsZero() {
+		return
+	}
+	if m.Method != METHOD_CREATE && err == nil {
+		if m.Method != "" || (queueWait < slowForwardWrite && writeElapsed < slowForwardWrite) {
+			return
+		}
+		now := time.Now()
+		if now.Sub(*lastSlowDataLog) < time.Second {
+			return
+		}
+		*lastSlowDataLog = now
+	}
+	method := m.Method
+	if method == "" {
+		method = "data"
+	}
+	log.Printf("nat_forward_ws_write ws_conn=%q forward_id=%d method=%s stage=%s queue_wait=%s write_elapsed=%s queue_depth=%d queue_capacity=%d encoded_bytes=%d err=%v",
+		c.tag, m.ID, method, stage, queueWait, writeElapsed, queueDepth, cap(c.send), encodedBytes, err)
+}
+
 // 写数据到websocket的对端
 func (c *Client) writePump() {
 	ticker := time.NewTicker(pingPeriod)
@@ -125,10 +157,12 @@ func (c *Client) writePump() {
 		ticker.Stop()
 		c.conn.Close()
 	}()
+	var lastSlowDataLog time.Time
 	for {
 		select {
 		case message, ok := <-c.send: //ok为判断channel是否关闭
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			dequeuedAt := time.Now()
+			c.conn.SetWriteDeadline(dequeuedAt.Add(writeWait))
 			if !ok {
 				// -send/-recv 收尾时正是这么退的(hub 注销 -> 关 send), 不是异常。
 				c.quietLog("nat_debug_client_send_chan_close")
@@ -137,8 +171,15 @@ func (c *Client) writePump() {
 				return
 			}
 
+			var queueWait time.Duration
+			var queueDepth int
+			if !message.queuedAt.IsZero() {
+				queueWait = dequeuedAt.Sub(message.queuedAt)
+				queueDepth = len(c.send)
+			}
 			w, err := c.conn.NextWriter(websocket.BinaryMessage)
 			if err != nil {
+				c.logForwardWrite(message, "next-writer", queueWait, time.Since(dequeuedAt), queueDepth, 0, err, &lastSlowDataLog)
 				return
 			}
 
@@ -147,8 +188,20 @@ func (c *Client) writePump() {
 				log.Println("nat_debug_write_websocket", message.ID, message.Method, md5Val, "\n", string(message.Body))
 			}
 			msgByte, _ := message.encode()
-			w.Write(msgByte)
-			if err := w.Close(); err != nil {
+			var writeStart time.Time
+			if !message.queuedAt.IsZero() {
+				writeStart = time.Now()
+			}
+			_, writeErr := w.Write(msgByte)
+			closeErr := w.Close()
+			if !writeStart.IsZero() {
+				stage, err := "write-frame", writeErr
+				if err == nil {
+					err = closeErr
+				}
+				c.logForwardWrite(message, stage, queueWait, time.Since(writeStart), queueDepth, len(msgByte), err, &lastSlowDataLog)
+			}
+			if closeErr != nil {
 				return
 			}
 		case <-ticker.C:
@@ -243,6 +296,9 @@ func (c *Client) localReadPump() {
 		}
 
 		if msg.Method == METHOD_CREATE {
+			if msg.Type == ConnTCP {
+				log.Printf("nat_forward_create_received server=%q forward_id=%d entry_tag=%q", c.tag, msg.ID, msg.Tag)
+			}
 			// ConnHTTP: dial 本地代理; ConnTCP: 按入口端口查写死的 target。
 			// 查不到 target 或 dial 失败: 不建 bridge, 回 CLOSE 让服务端拆链。
 			proxConn, derr := dialForCreate(c, msg)

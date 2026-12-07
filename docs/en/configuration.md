@@ -4,6 +4,10 @@ The default config path is `conf/router.yaml` (specifiable with `-c`). Search or
 
 `default` and `hosts` support hot reload (changing the file takes effect when `watcher: true`); other items require a restart.
 
+Configuration must be a single YAML document. Unknown or duplicate fields, type errors, invalid ACL entries, and invalid target policies reject the entire load; a failed reload retains the last valid configuration. An explicitly empty allowlist still means unrestricted.
+
+HTTP requests pass the source allowlist before ordinary or WebSocket forwarding. The subscriber’s local proxy applies its own destination policy, and direct connections dial only a checked numeric address. If an external proxy handles DNS or egress, configure the destination ACL at that proxy’s egress.
+
 This page explains each config section in turn. Routing semantics (`target`/`proxy`/`match`/`dns`, etc.) are detailed in [routing.md](routing.md); TUN/bypass/loopGuard are in [tun-features.md](tun-features.md) and [multi-instance-loop.md](multi-instance-loop.md).
 
 ## Top level
