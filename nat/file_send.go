@@ -336,7 +336,7 @@ const closeGrace = 3 * time.Second
 
 func (s *oneShotSender) close() {
 	if s.client != nil {
-		s.client.hub.unregister <- s.client
+		s.client.hub.Unregister(s.client)
 	}
 	if s.writeDone != nil {
 		select {
@@ -365,7 +365,6 @@ func dialSender(cfg conf.WsClient, tag string) (*oneShotSender, error) {
 	}
 
 	hub := newHub()
-	go hub.run()
 	bridge := newBridgeHub()
 	go bridge.run()
 
@@ -404,7 +403,7 @@ func dialSender(cfg conf.WsClient, tag string) (*oneShotSender, error) {
 		tag: tag, receive: cfg.Receive, uuid: cfg.UUID, quiet: true}
 	s.client.setDirectPeer(s.peer)
 	s.peer.setClient(s.client)
-	hub.register <- s.client
+	hub.Register(s.client)
 	s.writeDone = make(chan struct{})
 	go func() {
 		s.client.writePump()

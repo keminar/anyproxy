@@ -22,8 +22,14 @@ type Client struct {
 	// The websocket connection.
 	conn *websocket.Conn
 
-	// Buffered channel of outbound messages.
+	// Buffered channel of outbound messages. It is never closed: lifecycle shutdown
+	// uses done, while slots provides bounded per-client backpressure.
 	send chan *Message
+
+	lifecycleMu sync.Mutex
+	done        chan struct{}
+	slots       chan struct{}
+	closed      bool
 
 	// TCP bridges live as long as this exact WebSocket client. Keeping a separate
 	// set lets disconnect also close bridges that have received a TCP half-close.
@@ -37,21 +43,16 @@ type Client struct {
 	Email string
 
 	// AuthData is immutable application-owned admission data for this connection.
-	AuthData   any
-	registered chan struct{} // optional acknowledgement for admission-controlled registration
+	AuthData any
 
-	// RemoteIP 是这条连接建立时的 TCP 对端 IP。服务端(serveWs)才赋值, 订阅方侧
-	// 保持零值。用对端地址而不是 X-Real-IP 等头部: 头部由客户端自己写, 可被伪造,
-	// 生命周期事件里把它当"这台机器从哪连过来"的证据会误导排障。
+	// RemoteIP 由服务端在握手时解析；只有可信代理提供的客户端 IP 才会被采纳。
 	RemoteIP string
 
 	// 订阅特征
 	Subscribe []SubscribeMessage
 
-	// 以下两个仅订阅方(client)侧使用, 服务端(nat/conn.go 的 serveWs 构造 Client 时)不赋值,
-	// 保持零值即可(服务端连接不会走 localReadPump/dialForCreate)
-	bridge  *BridgeHub        // 替代原全局 LocalBridge, 每条 server 连接一份, 避免多连接间请求ID撞车
-	forward map[string]string // 替代原全局 localForward, 每条 server 连接一份, 避免入口 tag 撞车
+	bridge  *BridgeHub        // 固定使用接入时绑定的桥接表，避免跨连接或服务代际错投
+	forward map[string]string // 仅订阅方使用，每条连接一份，避免入口 tag 撞车
 
 	// tag 日志前缀, 区分多条并发连接。服务端(nat/conn.go 的 serveWs)按连接序号生成,
 	// 订阅方(nat/handler.go)用 cfg.Connect, 两套编号各自只在自己进程的日志里有意义。
@@ -96,6 +97,70 @@ func (c *Client) quietLog(format string, args ...interface{}) {
 		return
 	}
 	log.Printf(format, args...)
+}
+
+func (c *Client) initLifecycle() {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.done != nil {
+		return
+	}
+	c.done = make(chan struct{})
+	c.slots = make(chan struct{}, cap(c.send))
+	for i := 0; i < cap(c.send); i++ {
+		c.slots <- struct{}{}
+	}
+}
+
+func (c *Client) enqueue(message *Message) error {
+	c.initLifecycle()
+	select {
+	case <-c.done:
+		return errClientClosed
+	case <-c.slots:
+	}
+
+	c.lifecycleMu.Lock()
+	if c.closed {
+		c.lifecycleMu.Unlock()
+		c.slots <- struct{}{}
+		return errClientClosed
+	}
+	if c.traceForwardWrites && message.isTCPForwardMessage() {
+		// The timestamp belongs to this queue admission, not the caller's message.
+		queued := *message
+		queued.queuedAt = time.Now()
+		message = &queued
+	}
+	// A slot was reserved above, so this send cannot block while the lifecycle
+	// lock excludes a concurrent close.
+	c.send <- message
+	c.lifecycleMu.Unlock()
+	return nil
+}
+
+func (c *Client) releaseSlot() {
+	c.slots <- struct{}{}
+}
+
+func (c *Client) closeLifecycle() {
+	c.initLifecycle()
+	c.lifecycleMu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.done)
+	}
+	c.lifecycleMu.Unlock()
+}
+
+func (c *Client) isClosed() bool {
+	c.initLifecycle()
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // nextRelayID 文件中继请求的下一个本地 ID。
@@ -156,64 +221,130 @@ func (c *Client) logForwardWrite(m *Message, stage string, queueWait, writeElaps
 		c.tag, m.ID, method, stage, queueWait, writeElapsed, queueDepth, cap(c.send), encodedBytes, err)
 }
 
+func (c *Client) writeMessage(message *Message, lastSlowDataLog *time.Time) (stage string, err error) {
+	var writeStart time.Time
+	var encodedBytes int
+	if !message.queuedAt.IsZero() {
+		writeStart = time.Now()
+		queueWait, queueDepth := writeStart.Sub(message.queuedAt), len(c.send)
+		defer func() {
+			c.logForwardWrite(message, stage, queueWait, time.Since(writeStart), queueDepth, encodedBytes, err, lastSlowDataLog)
+		}()
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return "set-data-deadline", err
+	}
+	w, err := c.conn.NextWriter(websocket.BinaryMessage)
+	if err != nil {
+		return "next-writer", err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = w.Close()
+		}
+	}()
+
+	if config.DebugLevel >= config.LevelDebugBody {
+		md5Val, _ := md5Byte(message.Body)
+		log.Println("nat_debug_write_websocket", message.ID, message.Method, md5Val, "\n", string(message.Body))
+	}
+	msgByte, err := message.encode()
+	if err != nil {
+		return "encode", err
+	}
+	encodedBytes = len(msgByte)
+	if !writeStart.IsZero() {
+		writeStart = time.Now()
+	}
+	n, err := w.Write(msgByte)
+	if err != nil {
+		return "write-frame", err
+	}
+	if n != len(msgByte) {
+		return "write-frame", io.ErrShortWrite
+	}
+	closed = true
+	if err := w.Close(); err != nil {
+		return "close-writer", err
+	}
+	return "write-frame", nil
+}
+
+func (c *Client) writePing() (string, error) {
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return "set-ping-deadline", err
+	}
+	if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+		return "write-ping", err
+	}
+	return "", nil
+}
+
+func (c *Client) writeClose() (string, error) {
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return "set-close-deadline", err
+	}
+	body := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
+	if err := c.conn.WriteMessage(websocket.CloseMessage, body); err != nil {
+		return "write-close", err
+	}
+	return "client-lifecycle-closed", nil
+}
+
 // 写数据到websocket的对端
 func (c *Client) writePump() {
+	c.initLifecycle()
 	ticker := time.NewTicker(pingPeriod)
+	exitStage := "client-lifecycle-closed"
+	var exitErr error
 	defer func() {
 		ticker.Stop()
-		c.conn.Close()
+		if exitErr != nil && !c.isClosed() {
+			// A terminal writer failure must release producers waiting on queue
+			// backpressure even if the read pump is itself blocked in Hub.Send.
+			c.hub.Unregister(c)
+		}
+		if exitErr != nil {
+			c.quietLog("[%s] websocket write pump exit email=%s stage=%s err=%v", c.tag, c.Email, exitStage, exitErr)
+		} else {
+			c.quietLog("[%s] websocket write pump exit email=%s stage=%s", c.tag, c.Email, exitStage)
+		}
+		if err := c.conn.Close(); err != nil {
+			c.quietLog("[%s] websocket connection close email=%s err=%v", c.tag, c.Email, err)
+		}
 	}()
 	var lastSlowDataLog time.Time
+	write := func(message *Message) bool {
+		c.releaseSlot()
+		exitStage, exitErr = c.writeMessage(message, &lastSlowDataLog)
+		return exitErr == nil
+	}
+
 	for {
 		select {
-		case message, ok := <-c.send: //ok为判断channel是否关闭
-			dequeuedAt := time.Now()
-			c.conn.SetWriteDeadline(dequeuedAt.Add(writeWait))
-			if !ok {
-				// -send/-recv 收尾时正是这么退的(hub 注销 -> 关 send), 不是异常。
-				c.quietLog("nat_debug_client_send_chan_close")
-				// The hub closed the channel.
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
-
-			var queueWait time.Duration
-			var queueDepth int
-			if !message.queuedAt.IsZero() {
-				queueWait = dequeuedAt.Sub(message.queuedAt)
-				queueDepth = len(c.send)
-			}
-			w, err := c.conn.NextWriter(websocket.BinaryMessage)
-			if err != nil {
-				c.logForwardWrite(message, "next-writer", queueWait, time.Since(dequeuedAt), queueDepth, 0, err, &lastSlowDataLog)
-				return
-			}
-
-			if config.DebugLevel >= config.LevelDebugBody {
-				md5Val, _ := md5Byte(message.Body)
-				log.Println("nat_debug_write_websocket", message.ID, message.Method, md5Val, "\n", string(message.Body))
-			}
-			msgByte, _ := message.encode()
-			var writeStart time.Time
-			if !message.queuedAt.IsZero() {
-				writeStart = time.Now()
-			}
-			_, writeErr := w.Write(msgByte)
-			closeErr := w.Close()
-			if !writeStart.IsZero() {
-				stage, err := "write-frame", writeErr
-				if err == nil {
-					err = closeErr
-				}
-				c.logForwardWrite(message, stage, queueWait, time.Since(writeStart), queueDepth, len(msgByte), err, &lastSlowDataLog)
-			}
-			if closeErr != nil {
+		case message := <-c.send:
+			if !write(message) {
 				return
 			}
 		case <-ticker.C:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			exitStage, exitErr = c.writePing()
+			if exitErr != nil {
 				return
+			}
+		case <-c.done:
+			// No new message can be admitted after done closes. Drain everything
+			// already accepted before closing the websocket.
+			for {
+				select {
+				case message := <-c.send:
+					if !write(message) {
+						return
+					}
+				default:
+					exitStage, exitErr = c.writeClose()
+					return
+				}
 			}
 		}
 	}
@@ -221,10 +352,7 @@ func (c *Client) writePump() {
 
 // 服务器从websocket的客户端读取数据
 func (c *Client) serverReadPump() {
-	defer func() {
-		c.hub.unregister <- c
-		c.conn.Close()
-	}()
+	defer c.hub.Disconnect(c)
 	c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	c.conn.SetPongHandler(func(string) error { c.conn.SetReadDeadline(time.Now().Add(pongWait)); return nil })
 	for {
@@ -257,14 +385,11 @@ func (c *Client) serverReadPump() {
 		if handleFileRelayServer(c, msg) {
 			continue
 		}
-		// 先取一份快照再投递(见 conn.go 的 serverState)。拿不到 bridge 只有两种情况:
-		// 服务没起来, 或者本用例已经收尾、这条连接是上一轮残留的 goroutine。以前这里
-		// 直接解引用全局指针, 那两种情况下就是 nil 崩溃。
-		b := currentServerState().bridge
-		if b == nil {
-			continue
+		// 每条服务端 websocket 固定使用接入时绑定的 BridgeHub；全局状态热切换时，
+		// 旧连接不会把消息误投到新一代 bridge 表。
+		if c.bridge != nil {
+			c.bridge.broadcast <- msg
 		}
-		b.broadcast <- msg
 	}
 }
 
@@ -314,7 +439,9 @@ func (c *Client) localReadPump() {
 				// nat/message.go): 否则服务端只看得到"连接没数据就断了", 真正的原因
 				// (比如查不到 forward 映射)只留在这台机器自己的本地日志里。
 				closeMsg := &Message{ID: msg.ID, Type: msg.Type, Method: METHOD_CLOSE, Body: []byte(derr.Error())}
-				c.hub.broadcast <- &CMessage{client: c, message: closeMsg}
+				if err := c.hub.Send(&CMessage{client: c, message: closeMsg}); err != nil {
+					log.Println(trace.ID(msg.ID), c.tag, "nat_local_debug send close error", err)
+				}
 				continue
 			}
 			b := c.bridge.Register(c, msg.ID, msg.Type, proxConn)

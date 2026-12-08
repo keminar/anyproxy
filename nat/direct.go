@@ -427,10 +427,8 @@ func (d *directPeer) send(method string, id uint, payload interface{}) error {
 	if err != nil {
 		return err
 	}
-	// 与数据面共用 hub.broadcast: 它是无缓冲通道且不会被关闭, 直接写 client.send 会与
-	// close 竞争(见 Hub.run 注释)。
-	c.hub.broadcast <- &CMessage{client: c, message: &Message{ID: id, Type: ConnTCP, Method: method, Body: body}}
-	return nil
+	// 与数据面共用 Hub.Send: 队列满时只反压这条 websocket 的生产者，断线则返回错误。
+	return c.hub.Send(&CMessage{client: c, message: &Message{ID: id, Type: ConnTCP, Method: method, Body: body}})
 }
 
 // handleDirectClient 订阅方侧处理服务端下发的直连信令。返回 true 表示消息已消费。

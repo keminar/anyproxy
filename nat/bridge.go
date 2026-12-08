@@ -95,9 +95,7 @@ func (b *Bridge) Write(p []byte) (n int, err error) {
 
 	// Count bytes only after the Hub accepts the frame into this client's queue.
 	// This is not an acknowledgement from the peer.
-	done := make(chan error, 1)
-	b.client.hub.broadcast <- &CMessage{client: b.client, message: msg, done: done}
-	if err := <-done; err != nil {
+	if err := b.client.hub.Send(&CMessage{client: b.client, message: msg}); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -105,18 +103,15 @@ func (b *Bridge) Write(p []byte) (n int, err error) {
 
 // Open 通知websocket 创建连接。tag 仅用于裸TCP路径(ConnTCP), 供订阅方查固定
 // target; HTTP 路径传空串即可。
-func (b *Bridge) Open(tag string) {
+func (b *Bridge) Open(tag string) error {
 	msg := &Message{ID: b.reqID, Type: b.typ, Method: METHOD_CREATE, Tag: tag}
-	//b.client.send <- msg //注意:不能直接写send会与close有并发安全冲突
-	cmsg := &CMessage{client: b.client, message: msg}
-	b.client.hub.broadcast <- cmsg
+	return b.client.hub.Send(&CMessage{client: b.client, message: msg})
 }
 
 // CloseWrite 通知tcp关闭连接
-func (b *Bridge) CloseWrite() {
+func (b *Bridge) CloseWrite() error {
 	msg := &Message{ID: b.reqID, Type: b.typ, Method: METHOD_CLOSE}
-	cmsg := &CMessage{client: b.client, message: msg}
-	b.client.hub.broadcast <- cmsg
+	return b.client.hub.Send(&CMessage{client: b.client, message: msg})
 }
 
 // WritePump 从websocket hub读数据写到请求http端

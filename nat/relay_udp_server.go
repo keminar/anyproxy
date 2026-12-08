@@ -276,7 +276,10 @@ func (u *udpRelay) openUplink() {
 	u.upToken = token
 	u.mu.Unlock()
 
-	peer.hub.broadcast <- &CMessage{client: peer, message: &Message{Type: ConnTCP, Method: METHOD_RELAY_UDP_OPEN, Body: body}}
+	if err := peer.hub.Send(&CMessage{client: peer, message: &Message{Type: ConnTCP, Method: METHOD_RELAY_UDP_OPEN, Body: body}}); err != nil {
+		fail("send open: " + err.Error())
+		return
+	}
 	log.Printf("nat relay udp %s: asked email %s to open an uplink", u.rule.Listen, u.rule.Email)
 
 	// 注册包是从 UDP 那侧来的(由 tryRegister 处理), 这里只做超时兜底。

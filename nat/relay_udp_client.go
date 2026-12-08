@@ -123,8 +123,9 @@ func (u *udpUplink) reply(c *Client, r RelayUDPReady) {
 		u.logf("encode ready: %v", err)
 		return
 	}
-	// 与数据面共用 hub.broadcast, 理由同直连信令(见 directPeer.send)。
-	c.hub.broadcast <- &CMessage{client: c, message: &Message{Type: ConnTCP, Method: METHOD_RELAY_UDP_READY, Body: body}}
+	if err := c.hub.Send(&CMessage{client: c, message: &Message{Type: ConnTCP, Method: METHOD_RELAY_UDP_READY, Body: body}}); err != nil {
+		u.logf("send ready: %v", err)
+	}
 }
 
 // ensureConn 建上行 socket 并注册。已经有上行时也要重新注册一次: B 会在忘掉上行之后

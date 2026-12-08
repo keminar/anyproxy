@@ -136,12 +136,11 @@ func Eable() bool {
 // NewServer 开启服务
 func NewServer(addr *string) {
 	hub := newHub()
-	go hub.run()
 	bridge := newBridgeHub()
 	go bridge.run()
 	setServerState(hub, bridge, true)
 
-	mux := newWebSocketMux(hub)
+	mux := newWebSocketMux(hub, bridge)
 
 	// 直连用的 UDP 反射器, 绑同一个端口号(TCP/UDP 互不冲突), 订阅方可直接从 websocket
 	// 的连接地址推出它, 不用额外配置。订阅方必须用 QUIC 那个 socket 去问它要端点 ——
@@ -163,16 +162,16 @@ func NewServer(addr *string) {
 }
 
 // Do not serve the global mux: it may contain unrelated diagnostic handlers.
-func newWebSocketMux(hub *Hub) *http.ServeMux {
+func newWebSocketMux(hub *Hub, bridge *BridgeHub) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-		serveWs(hub, w, r)
+		serveWs(hub, bridge, w, r)
 	})
 	return mux
 }
 
 // serveWs handles websocket requests from the peer.
-func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
+func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request) {
 	// 白名单非空时，可信代理必须提供真实客户端 IP，不能以代理地址代替。
 	clientIP, fromProxy := clientIPOf(r)
 	if !serverIPAllowedWithLoopback(clientIP, !fromProxy) {
@@ -280,13 +279,11 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	conn.SetReadDeadline(time.Time{})
-	client := &Client{hub: hub, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP, traceForwardWrites: true}
+	client := &Client{hub: hub, bridge: bridge, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP, traceForwardWrites: true}
 	if lookup != nil && admit != nil {
 		admit(r.Context(), user.User, user.Email, publicKey, func(data any) {
 			client.AuthData = data
-			client.registered = make(chan struct{})
-			hub.register <- client
-			<-client.registered
+			hub.Register(client)
 			registered = true
 		})
 		if !registered {
@@ -301,7 +298,7 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		if err := conn.WriteMessage(websocket.TextMessage, []byte("ok")); err != nil {
 			return
 		}
-		hub.register <- client
+		hub.Register(client)
 		registered = true
 	}
 

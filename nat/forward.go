@@ -241,7 +241,10 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
 	}()
 
 	// 通知订阅方创建到内网目标的连接
-	b.Open(r.Tag)
+	if err := b.Open(r.Tag); err != nil {
+		log.Println(trace.ID(id), "nat forward open websocket bridge:", err)
+		return
+	}
 
 	done := make(chan struct{})
 	var upErr error

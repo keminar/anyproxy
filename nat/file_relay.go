@@ -159,7 +159,7 @@ func (b *fileRelayBroker) onRequest(c *Client, msg *Message) {
 	}
 	reply := func(err string) {
 		body, _ := json.Marshal(FileRelayReady{Err: err})
-		c.hub.broadcast <- &CMessage{client: c, message: &Message{ID: msg.ID, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY, Body: body}}
+		_ = c.hub.Send(&CMessage{client: c, message: &Message{ID: msg.ID, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY, Body: body}})
 	}
 	if req.Email == c.Email {
 		reply("cannot relay a file to yourself")
@@ -192,7 +192,11 @@ func (b *fileRelayBroker) onRequest(c *Client, msg *Message) {
 		b.drop(route)
 		return
 	}
-	peer.hub.broadcast <- &CMessage{client: peer, message: &Message{ID: id, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_OPEN, Body: body}}
+	if err := peer.hub.Send(&CMessage{client: peer, message: &Message{ID: id, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_OPEN, Body: body}}); err != nil {
+		b.drop(route)
+		reply(fmt.Sprintf("subscriber %s disconnected before accepting the relay request", req.Email))
+		return
+	}
 	log.Printf("[%s->%s] nat file relay: email %s -> %s, relaying a file transfer request", c.tag, peer.tag, c.Email, req.Email)
 }
 
@@ -217,7 +221,7 @@ func (b *fileRelayBroker) forward(from *Client, msg *Message) {
 	closing := msg.Method == METHOD_CLOSE
 	b.mu.Unlock()
 
-	other.client.hub.broadcast <- &CMessage{client: other.client, message: &Message{ID: other.id, Type: ConnFileRelay, Method: msg.Method, Body: msg.Body}}
+	_ = other.client.hub.Send(&CMessage{client: other.client, message: &Message{ID: other.id, Type: ConnFileRelay, Method: msg.Method, Body: msg.Body}})
 	if closing {
 		b.drop(route)
 	}
@@ -263,14 +267,13 @@ func (b *fileRelayBroker) sweepLocked(now time.Time) {
 	if len(expired) == 0 {
 		return
 	}
-	// 同 clientGone: 通知不能在持锁期间发。这里是持着 b.mu 被调用的, 而 hub 那侧
-	// (Hub.run 的 unregister 分支)会调 clientGone 来抢同一把锁 —— 在这里阻塞在
-	// hub.broadcast 上, 就会跟它互相等成死锁。
+	// 同 clientGone: 通知不能在持锁期间发。Hub.Send 可能因目标 Client 的队列已满
+	// 而等待；持着 b.mu 等会阻塞其它路由清理，所以仍放到解锁后的 goroutine。
 	go func() {
 		for _, side := range expired {
 			body, _ := json.Marshal(FileRelayReady{Err: "peer did not respond in time"})
-			side.client.hub.broadcast <- &CMessage{client: side.client,
-				message: &Message{ID: side.id, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY, Body: body}}
+			_ = side.client.hub.Send(&CMessage{client: side.client,
+				message: &Message{ID: side.id, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY, Body: body}})
 		}
 	}()
 }
@@ -296,11 +299,8 @@ func (b *fileRelayBroker) clientGone(c *Client) {
 	if len(affected) == 0 {
 		return
 	}
-	// 通知另一端必须另起 goroutine 发, 不能在这里直接发: clientGone 是在 Hub.run()
-	// 的 unregister 分支里**同步**调用的, 而 hub.broadcast 是无缓冲 channel、唯一的
-	// 读取者正是 Hub.run() 自己 —— 在这里直接发就是自己等自己, 整个 hub 会就此永久
-	// 卡死(现象: 之后所有连接的注册、所有消息转发全部无响应, 而且只在这个断线的
-	// client 身上确实挂着中继路由时才触发, 所以表现为"第一次中继用完之后服务端就废了")。
+	// 通知另一端另起 goroutine 发：Hub.Send 会在目标队列满时施加反压，断线清理不应
+	// 等待另一个慢 Client；这样注册、注销和其它 Client 的发送都能继续。
 	go func() {
 		for _, route := range affected {
 			other := route.c
@@ -308,8 +308,8 @@ func (b *fileRelayBroker) clientGone(c *Client) {
 				other = route.a
 			}
 			body, _ := json.Marshal(FileRelayReady{Err: "peer disconnected"})
-			other.client.hub.broadcast <- &CMessage{client: other.client,
-				message: &Message{ID: other.id, Type: ConnFileRelay, Method: METHOD_CLOSE, Body: body}}
+			_ = other.client.hub.Send(&CMessage{client: other.client,
+				message: &Message{ID: other.id, Type: ConnFileRelay, Method: METHOD_CLOSE, Body: body}})
 		}
 	}()
 }
@@ -396,19 +396,15 @@ func newFileRelaySession(client *Client, id uint) *fileRelaySession {
 	s := &fileRelaySession{client: client, id: id}
 	send := func(b []byte) error {
 		body := append([]byte(nil), b...) // Write 之后调用方可能复用/修改 b, 必须复制
-		// 要投递回执: hub 队列满时这条消息会被丢掉(见 CMessage.done), 而字节流少一段
-		// 就是对端帧错位, 必须当场变成错误往上报, 不能装作发成功了。
-		done := make(chan error, 1)
-		client.hub.broadcast <- &CMessage{client: client,
-			message: &Message{ID: id, Type: ConnFileRelay, Body: body}, done: done}
-		return <-done
+		// Hub.Send 满队列时会反压，断线时返回错误；字节流不会静默少一段。
+		return client.hub.Send(&CMessage{client: client,
+			message: &Message{ID: id, Type: ConnFileRelay, Body: body}})
 	}
 	sendAck := func(n int64) error {
 		var body [8]byte
 		binary.BigEndian.PutUint64(body[:], uint64(n))
-		client.hub.broadcast <- &CMessage{client: client,
-			message: &Message{ID: id, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_ACK, Body: body[:]}}
-		return nil
+		return client.hub.Send(&CMessage{client: client,
+			message: &Message{ID: id, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_ACK, Body: body[:]}})
 	}
 	s.pipe = newMsgPipe(send, sendAck)
 	s.pipe.tag = client.tag
@@ -421,7 +417,7 @@ func (s *fileRelaySession) close(errReason string) {
 	fileRelayPipes.Delete(fileRelayKey{s.client, s.id})
 	s.pipe.Close()
 	body, _ := json.Marshal(FileRelayReady{Err: errReason})
-	s.client.hub.broadcast <- &CMessage{client: s.client, message: &Message{ID: s.id, Type: ConnFileRelay, Method: METHOD_CLOSE, Body: body}}
+	_ = s.client.hub.Send(&CMessage{client: s.client, message: &Message{ID: s.id, Type: ConnFileRelay, Method: METHOD_CLOSE, Body: body}})
 }
 
 // onFileRelayOpen C 侧收到中继请求: 按 email 查 receive.allow 里对应的 uuid, 派生
@@ -441,7 +437,7 @@ func onFileRelayOpen(c *Client, msg *Message) {
 	}
 	reply := func(errStr string) {
 		body, _ := json.Marshal(FileRelayReady{Err: errStr})
-		c.hub.broadcast <- &CMessage{client: c, message: &Message{ID: msg.ID, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY, Body: body}}
+		_ = c.hub.Send(&CMessage{client: c, message: &Message{ID: msg.ID, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY, Body: body}})
 	}
 	if req.Op != fileRelayOpWol {
 		if cfg.Dir == "" {
@@ -546,7 +542,9 @@ func openRelayConn(client *Client, toEmail, op string) (fileConn, *fileRelaySess
 	if err != nil {
 		return nil, nil, err
 	}
-	client.hub.broadcast <- &CMessage{client: client, message: &Message{ID: reqID, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_OPEN, Body: body}}
+	if err := client.hub.Send(&CMessage{client: client, message: &Message{ID: reqID, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_OPEN, Body: body}}); err != nil {
+		return nil, nil, err
+	}
 
 	var ready FileRelayReady
 	select {

@@ -39,13 +39,12 @@ func fileRelayTestServer(t *testing.T, users []conf.ServerUser) string {
 	// 用例遗留的 serverReadPump goroutine 可能还在跑并且每条消息都读一次 bridge,
 	// 裸赋值就是 data race(-race 下整个 nat 包判失败)。见 conn.go 的 serverState。
 	hub := newHub()
-	go hub.run()
 	bridge := newBridgeHub()
 	go bridge.run()
 	setServerState(hub, bridge, true)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		serveWs(hub, w, r)
+		serveWs(hub, bridge, w, r)
 	}))
 	t.Cleanup(srv.Close)
 	return strings.TrimPrefix(srv.URL, "http://")
@@ -439,7 +438,6 @@ func TestFileRelaySendRefusesInvalidOwnUUID(t *testing.T) {
 // 这里直接调用 onFileRelayOpen, 绕开 sendFileViaRelay 自己的格式校验, 专门盯住 C 侧。
 func TestFileRelayReceiveRefusesMalformedConfiguredUUID(t *testing.T) {
 	hub := newHub()
-	go hub.run()
 
 	c := &Client{
 		hub:  hub,
@@ -449,7 +447,7 @@ func TestFileRelayReceiveRefusesMalformedConfiguredUUID(t *testing.T) {
 			Allow: []conf.AllowedSender{{Email: "a@example.com", UUID: "not-a-real-uuid"}},
 		},
 	}
-	hub.register <- c
+	hub.Register(c)
 
 	body, err := json.Marshal(FileRelayOpen{FromEmail: "a@example.com", Salt: "test-salt"})
 	if err != nil {
@@ -479,9 +477,7 @@ func TestFileRelayReceiveRefusesMalformedConfiguredUUID(t *testing.T) {
 // 即使它的 deadline 早就过了。
 func TestFileRelayForwardMarksRouteReadyRegardlessOfDirection(t *testing.T) {
 	aHub := newHub()
-	go aHub.run()
 	cHub := newHub()
-	go cHub.run()
 
 	a := &Client{hub: aHub, send: make(chan *Message, 4), Email: "a@example.com"}
 	c := &Client{hub: cHub, send: make(chan *Message, 4), Email: "c@example.com"}
@@ -516,19 +512,17 @@ func TestFileRelayForwardMarksRouteReadyRegardlessOfDirection(t *testing.T) {
 	}
 }
 
-// TestClientGoneDoesNotDeadlockHub 回归用例: clientGone 是在 Hub.run() 的 unregister
-// 分支里同步调用的, 一旦它自己往 hub.broadcast(无缓冲, 唯一读者就是 Hub.run())发消息,
-// 就是自己等自己, 整个 hub 会永久卡死——现象是"中继成功传完一次、发送方进程退出断线
-// 之后, 服务端就再也接不了任何新连接、也转发不了任何消息了", 而且因为只在断线的
-// client 身上真的挂着中继路由时才触发, 看起来就是"第一次能用, 之后全废"。
+// TestClientGoneDoesNotDeadlockHub 验证断线清理不会等待另一端的发送队列腾出空位。
 func TestClientGoneDoesNotDeadlockHub(t *testing.T) {
 	hub := newHub()
-	go hub.run()
 
-	a := &Client{hub: hub, send: make(chan *Message, 4), Email: "a@example.com"}
-	c := &Client{hub: hub, send: make(chan *Message, 4), Email: "c@example.com"}
-	hub.register <- a
-	hub.register <- c
+	a := &Client{hub: hub, send: make(chan *Message, 1), Email: "a@example.com"}
+	c := &Client{hub: hub, send: make(chan *Message, 1), Email: "c@example.com"}
+	hub.Register(a)
+	hub.Register(c)
+	if err := hub.Send(&CMessage{client: c, message: &Message{ID: 9}}); err != nil {
+		t.Fatalf("fill peer queue: %v", err)
+	}
 
 	route := &fileRelayRoute{
 		a:        fileRelaySide{client: a, id: 1},
@@ -541,19 +535,29 @@ func TestClientGoneDoesNotDeadlockHub(t *testing.T) {
 	fileRelay.mu.Unlock()
 	defer fileRelay.drop(route)
 
-	// A 断线: Hub.run() 会在 unregister 分支里调用 clientGone, 后者要通知另一端 C。
-	hub.unregister <- a
-
-	// hub 必须还活着: 再来一个注册请求应该立刻被处理, 而不是永远排不上队。
 	done := make(chan struct{})
 	go func() {
-		hub.register <- &Client{hub: hub, send: make(chan *Message, 1)}
+		hub.Unregister(a)
+		hub.Register(&Client{hub: hub, send: make(chan *Message, 1)})
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("hub is deadlocked: clientGone must not send to hub.broadcast from inside the hub goroutine")
+		takeClientMessage(c)
+		t.Fatal("clientGone blocked hub lifecycle operations on a full peer queue")
+	}
+	defer hub.Unregister(c)
+
+	takeClientMessage(c)
+	select {
+	case msg := <-c.send:
+		c.releaseSlot()
+		if msg.ID != 2 || msg.Type != ConnFileRelay || msg.Method != METHOD_CLOSE {
+			t.Fatalf("unexpected disconnect notification: %+v", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer did not receive the disconnect notification after freeing a queue slot")
 	}
 }
 
@@ -564,9 +568,8 @@ func TestClientGoneDoesNotDeadlockHub(t *testing.T) {
 // 0x17030300 这种"帧长度"(其实就是 TLS 记录头 17 03 03), RDP 那头数据被偷走断线。
 func TestFileRelayDoesNotStealSameIDForwardMessages(t *testing.T) {
 	hub := newHub()
-	go hub.run()
 	c := &Client{hub: hub, send: make(chan *Message, 8), Email: "c@example.com"}
-	hub.register <- c
+	hub.Register(c)
 
 	const id = uint(7)
 	s := newFileRelaySession(c, id)

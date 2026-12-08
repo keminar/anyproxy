@@ -57,20 +57,32 @@ func (s *wsTunnel) transfer() bool {
 	}()
 
 	// 发送创建连接请求
-	b.Open("")
+	if err := b.Open(""); err != nil {
+		// The bridge may already own/close req.conn during concurrent client
+		// teardown, so ordinary forwarding can no longer safely reuse it.
+		log.Println(trace.ID(s.req.ID), "websocket bridge open:", err)
+		return true
+	}
 	var err error
 	done := make(chan struct{})
 
 	//发送请求给websocket
 	go func() {
 		defer close(done)
-		b.Write([]byte(s.buffer.String()))
-		s.readSize, err = b.CopyBuffer(b, s.req.reader, "request")
-		s.logCopyErr("request->websocket", err)
+		if _, writeErr := b.Write([]byte(s.buffer.String())); writeErr != nil {
+			s.logCopyErr("request header->websocket", writeErr)
+			s.req.conn.Close()
+			return
+		}
+		var upErr error
+		s.readSize, upErr = b.CopyBuffer(b, s.req.reader, "request")
+		s.logCopyErr("request->websocket", upErr)
 		if config.DebugLevel >= config.LevelDebug {
 			log.Println(trace.ID(s.req.ID), "request body size", s.readSize)
 		}
-		b.CloseWrite()
+		if closeErr := b.CloseWrite(); closeErr != nil {
+			s.logCopyErr("request close->websocket", closeErr)
+		}
 	}()
 	//取返回结果写入请求端
 	s.writeSize, err = b.WritePump()

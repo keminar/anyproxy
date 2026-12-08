@@ -30,7 +30,7 @@ const (
 )
 
 // SEND_CHAN_LEN 发送通道长度
-const SEND_CHAN_LEN = 500
+const SEND_CHAN_LEN = 400
 
 // AuthMessage 认证
 type AuthMessage struct {
@@ -91,20 +91,14 @@ type CMessage struct {
 	client  *Client
 	message *Message
 
-	// done 可选: 非 nil 时 hub 会把投递结果回送一次(nil 表示已进入该 Client 的发送
-	// 队列, 非 nil 表示没送出去)。
-	//
-	// 为什么需要它: hub 的发送队列满时会丢掉这条消息并断开该 Client(见 Hub.run),
-	// 这对"一条消息就是一条完整请求"的老路径无所谓, 但文件中继是把一个字节流切成
-	// 一条条消息发的 —— 中间悄悄少一条, 对端的帧边界就整个错位, 现象是莫名其妙的
-	// 解密失败/帧长度离谱, 且发送方还以为自己发成功了。设了这个字段就能当场知道。
-	//
-	// 现有调用方一律不设(nil), 行为完全不变。
+	// done 可选: 非 nil 时 Hub.Send 会把投递结果回送一次(nil 表示已进入该 Client
+	// 的发送队列, 非 nil 表示 Client 已注销/关闭)。队列满时 Hub.Send 会对该 Client
+	// 的生产者施加反压, 不再丢消息或断开 websocket。
 	done chan error
 }
 
 // signal 把投递结果回送给设置了 done 的调用方; 没设就是无操作。
-// 缓冲为 1 的 channel + 非阻塞发送: hub 是单 goroutine, 绝不能因为没人接收而卡住。
+// 使用缓冲为 1 的 channel；没有接收方时也不能阻塞发送方。
 func (c *CMessage) signal(err error) {
 	if c.done == nil {
 		return

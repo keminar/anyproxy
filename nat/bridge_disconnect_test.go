@@ -8,25 +8,10 @@ import (
 	"time"
 )
 
-func newBridgeTestClientHub(t *testing.T) *Hub {
-	t.Helper()
-	h := newHub()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.runWithLifecycle(func(ClientLifecycleEvent) {})
-	}()
-	t.Cleanup(func() {
-		close(h.register)
-		<-done
-	})
-	return h
-}
-
 func TestBridgeCopyCountsOnlyAcceptedFrames(t *testing.T) {
-	h := newBridgeTestClientHub(t)
+	h := newHub()
 	c := &Client{hub: h, send: make(chan *Message, 1)}
-	h.register <- c
+	h.Register(c)
 	bridges := newBridgeHub()
 	go bridges.run()
 	conn, peer := tcpPipe(t)
@@ -38,29 +23,49 @@ func TestBridgeCopyCountsOnlyAcceptedFrames(t *testing.T) {
 	if n, err := b.CopyBuffer(b, strings.NewReader("accepted"), "test"); n != 8 || err != nil {
 		t.Fatalf("accepted CopyBuffer = (%d, %v)", n, err)
 	}
-	// No writer is draining the channel; this frame should evict the client.
-	if n, err := b.CopyBuffer(b, strings.NewReader("full"), "test"); n != 0 || err == nil || !strings.Contains(err.Error(), "queue is full") {
-		t.Fatalf("full queue CopyBuffer = (%d, %v)", n, err)
+	// A full queue backpressures the copy; disconnect rejects the pending frame.
+	type result struct {
+		n   int64
+		err error
 	}
-	if n, err := b.Write([]byte("gone")); n != 0 || err == nil || !strings.Contains(err.Error(), "not registered") {
+	pending := make(chan result, 1)
+	go func() {
+		n, err := b.CopyBuffer(b, strings.NewReader("full"), "test")
+		pending <- result{n, err}
+	}()
+	select {
+	case got := <-pending:
+		t.Fatalf("full queue CopyBuffer returned before disconnect: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+	h.Disconnect(c)
+	select {
+	case got := <-pending:
+		if got.n != 0 || !errors.Is(got.err, errClientClosed) {
+			t.Fatalf("full queue CopyBuffer = (%d, %v)", got.n, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("disconnect did not release blocked copy")
+	}
+	if n, err := b.Write([]byte("gone")); n != 0 || !errors.Is(err, errClientNotRegistered) {
 		t.Fatalf("disconnected Write = (%d, %v)", n, err)
 	}
 	if up, _ := b.Stats(); up != 8 {
 		t.Fatalf("up = %d, want only the 8 bytes accepted by the Hub", up)
 	}
 	if _, err := conn.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("evicted bridge TCP socket was not closed: %v", err)
+		t.Fatalf("disconnected bridge TCP socket was not closed: %v", err)
 	}
 }
 
 func TestBridgeDisconnectClosesOnlyOwnedTCPBridges(t *testing.T) {
-	h := newBridgeTestClientHub(t)
+	h := newHub()
 	bridges := newBridgeHub()
 	go bridges.run()
 	old := &Client{hub: h, Email: "same@example.com", send: make(chan *Message, 1)}
 	replacement := &Client{hub: h, Email: old.Email, send: make(chan *Message, 1)}
-	h.register <- old
-	h.register <- replacement
+	h.Register(old)
+	h.Register(replacement)
 
 	register := func(c *Client, id uint) *Bridge {
 		conn, peer := tcpPipe(t)
@@ -86,9 +91,11 @@ func TestBridgeDisconnectClosesOnlyOwnedTCPBridges(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("METHOD_CLOSE was not processed")
 	}
+	if _, err := halfClosed.conn.Write([]byte("queued data")); err != nil {
+		t.Fatalf("normal METHOD_CLOSE prevented the writer from draining queued data: %v", err)
+	}
 
-	// Use the same unregister path as the WebSocket reader on exit.
-	h.unregister <- old
+	h.Unregister(old)
 	select {
 	case _, ok := <-active.send:
 		if ok {

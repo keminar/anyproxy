@@ -15,7 +15,6 @@ import (
 func newTestBrokerHub(t *testing.T) *Hub {
 	t.Helper()
 	h := newHub()
-	go h.run()
 	return h
 }
 
@@ -24,7 +23,7 @@ func newTestBrokerHub(t *testing.T) *Hub {
 func newTestBrokerClient(t *testing.T, h *Hub, email string) *Client {
 	t.Helper()
 	c := &Client{hub: h, send: make(chan *Message, 8), Email: email, tag: email}
-	h.register <- c
+	h.Register(c)
 	deadline := time.Now().Add(2 * time.Second)
 	for h.GetClientByEmail(email) == nil && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)

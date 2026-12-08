@@ -11,9 +11,13 @@ import (
 	"github.com/keminar/anyproxy/proto/http"
 )
 
+var (
+	errClientNotRegistered = errors.New("client is not registered on this hub")
+	errClientClosed        = errors.New("client is closed")
+)
+
 // ClientLifecycleEvent 是订阅方连接的一次生命周期变化。connect 在 hub 登记
-// 客户端时触发，disconnect 在 hub 注销客户端时触发——两个事件都来自 hub 自己的
-// 串行 run() 循环，而不是靠读循环退出或超时推断，所以与实际连接状态一一对应。
+// 客户端时触发，disconnect 在 hub 注销客户端时触发。
 type ClientLifecycleEvent struct {
 	// Kind 取 "connect" 或 "disconnect"。
 	Kind string
@@ -31,172 +35,131 @@ type ClientLifecycleEvent struct {
 }
 
 // ClientLifecycle 是可选的客户端连接生命周期回调。供嵌入 nat 的服务端（如
-// cloudme-broker）把连接/断开事件记到自己那侧；为 nil 时完全不触发，现有行为不变。
+// cloudme-broker）把连接/断开事件记到自己那侧；请在启动服务前设置。
 //
-// 回调在 hub.run() 的串行循环里同步调用，**必须立即返回、不得阻塞**：这里卡住会
-// 阻塞整条 hub 的消息广播。需要落库/网络 I/O 的实现应把事件投进自己的带缓冲队列
-// 由后台 goroutine 消费，队列满时宁愿丢事件也不要等。
+// 同一 Hub 的回调串行执行。回调可以查询 Hub 状态，但不得阻塞或注册、注销连接；
+// 需要落库/网络 I/O 的实现应把事件投进自己的带缓冲队列，由后台 goroutine 消费。
 // 在线状态应按 Email 维护活跃 ConnID 集合；下线事件只移除对应连接。
 var ClientLifecycle func(ClientLifecycleEvent)
 
 var lifecycleConnSeq atomic.Uint64
 
-// Hub maintains the set of active clients and broadcasts messages to the
-// clients.
+// Hub maintains the set of active clients. A full send queue only blocks
+// producers targeting that client, not lifecycle operations or other clients.
 type Hub struct {
-	// mu 保护 clients。register/unregister/broadcast 由 run() 那个 goroutine 串行处理,
-	// 本来不需要加锁; 但 GetClientByEmail/GetClient(direct_broker.go、forward.go、
-	// file_relay.go、relay_udp_server.go 等都会调)是从各自连接的读循环 goroutine 直接
-	// 同步读 clients 的, 并不经过 run() 那几个 channel——不加锁就是并发读写 map, 轻则
-	// -race 报错, 重则 "fatal error: concurrent map read and map write" 直接崩掉进程。
-	mu sync.RWMutex
-	// Clients and their lifecycle connection IDs.
+	lifecycleMu sync.Mutex
+	onLifecycle func(ClientLifecycleEvent)
+
+	mu      sync.RWMutex
 	clients map[*Client]uint64
-
-	// Inbound messages from the clients.
-	broadcast chan *CMessage
-
-	// Register requests from the clients.
-	register chan *Client
-
-	// Unregister requests from clients.
-	unregister chan *Client
-	disconnect chan disconnectRequest
-}
-
-type disconnectRequest struct {
-	client *Client
-	done   chan struct{}
 }
 
 func newHub() *Hub {
-	// 无缓冲通道，保证并发安全
 	return &Hub{
-		broadcast:  make(chan *CMessage),
-		register:   make(chan *Client),
-		unregister: make(chan *Client),
-		disconnect: make(chan disconnectRequest),
-		clients:    make(map[*Client]uint64),
+		clients: make(map[*Client]uint64),
+		onLifecycle: func(event ClientLifecycleEvent) {
+			if hook := ClientLifecycle; hook != nil {
+				hook(event)
+			}
+		},
 	}
 }
 
-func (h *Hub) run() {
-	h.runWithLifecycle(func(event ClientLifecycleEvent) {
-		if hook := ClientLifecycle; hook != nil {
-			hook(event)
-		}
+func (h *Hub) emit(kind string, client *Client, id uint64) {
+	h.onLifecycle(ClientLifecycleEvent{
+		Kind:     kind,
+		ConnID:   id,
+		Email:    client.Email,
+		User:     client.User,
+		RemoteIP: client.RemoteIP,
+		At:       time.Now(),
 	})
 }
 
-func (h *Hub) runWithLifecycle(hook func(ClientLifecycleEvent)) {
-	// 始终在 Hub 锁外通知，回调可以查询 Hub 状态。
-	emit := func(kind string, client *Client, id uint64) {
-		hook(ClientLifecycleEvent{
-			Kind:     kind,
-			ConnID:   id,
-			Email:    client.Email,
-			User:     client.User,
-			RemoteIP: client.RemoteIP,
-			At:       time.Now(),
-		})
-	}
-	remove := func(client *Client, force bool) {
-		h.mu.Lock()
-		id, ok := h.clients[client]
-		if ok {
-			delete(h.clients, client)
-		}
+// Register makes the client visible and emits its connect event before returning.
+func (h *Hub) Register(client *Client) int {
+	client.initLifecycle()
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+
+	h.mu.Lock()
+	if _, exists := h.clients[client]; exists || client.isClosed() {
 		n := len(h.clients)
 		h.mu.Unlock()
-		if force && client.conn != nil {
-			// Close the socket itself: closing send alone can drain queued frames first.
-			client.conn.Close()
-		}
-		if ok {
-			close(client.send)
-			client.closeTCPBridges()
-			client.quietLog("[%s] client email %s disconnected, total client nums %d\n", client.tag, client.Email, n)
-			emit("disconnect", client, id)
-			// Tear down file relay routes even if the reader hasn't stopped yet.
-			fileRelay.clientGone(client)
-		}
+		return n
 	}
-	for {
-		select {
-		case client, ok := <-h.register:
-			if !ok {
-				return
-			}
-			h.mu.Lock()
-			if _, exists := h.clients[client]; exists {
-				h.mu.Unlock()
-				continue
-			}
-			id := lifecycleConnSeq.Add(1)
-			h.clients[client] = id
-			h.mu.Unlock()
-			emit("connect", client, id)
-			if client.registered != nil {
-				close(client.registered)
-			}
-		case client := <-h.unregister:
-			remove(client, false)
-		case request := <-h.disconnect:
-			remove(request.client, true)
-			close(request.done)
-		case cmessage := <-h.broadcast:
-			if config.DebugLevel >= config.LevelDebug {
-				log.Println("client nums", h.ClientCount())
-			}
-			if config.DebugLevel >= config.LevelDebugBody {
-				md5Val, _ := md5Byte(cmessage.message.Body)
-				log.Println("nat_debug_write_client_hub", cmessage.message.ID, cmessage.message.Method, md5Val)
-			}
-			// 使用broadcast 无缓冲且不会关闭解决并发问题
-			// 如果在外部直接写client.send,会与close()有并发安全冲突
-			//
-			// 投递结果要回报给调用方(见 CMessage.done): 队列满时这条消息是被丢掉的,
-			// 不告知的话发送方会以为发成功了 —— 对文件中继这种"一个字节流切成多条
-			// 消息"的用法, 悄悄少一条就是对端帧错位, 排查起来毫无头绪。
-			err := errors.New("client is not registered on this hub")
-			// 队列满被踢的客户端在这里记一次: 它不会走 unregister 分支, 不补上就
-			// 少一条下线事件。先暂存 client、解锁后再发 hook, 避免在锁内调外部代码。
-			var dropped *Client
-			var droppedID uint64
-			h.mu.Lock()
-		Exit:
-			for client, id := range h.clients {
-				if client != cmessage.client {
-					continue
-				}
-				message := cmessage.message
-				if client.traceForwardWrites && message.isTCPForwardMessage() {
-					// The timestamp belongs to this delivery, not the caller's message.
-					queued := *message
-					queued.queuedAt = time.Now()
-					message = &queued
-				}
-				select {
-				case client.send <- message:
-					err = nil
-					break Exit
-				default: // 当send chan写不进时会走进default，防止某一个send卡着影响整个系统
-					close(client.send)
-					delete(h.clients, client)
-					dropped, droppedID = client, id
-					log.Printf("net_client_send_chan_full, client email %s disconnected\n", client.Email)
-					err = errors.New("send queue is full, this client was disconnected")
-					break Exit
-				}
-			}
-			h.mu.Unlock()
-			if dropped != nil {
-				dropped.closeTCPBridges()
-				emit("disconnect", dropped, droppedID)
-			}
-			cmessage.signal(err)
-		}
+	id := lifecycleConnSeq.Add(1)
+	h.clients[client] = id
+	n := len(h.clients)
+	h.mu.Unlock()
+	h.emit("connect", client, id)
+	return n
+}
+
+// Unregister removes the client and releases producers blocked by backpressure.
+func (h *Hub) Unregister(client *Client) bool {
+	return h.remove(client, false)
+}
+
+func (h *Hub) remove(client *Client, force bool) bool {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+
+	h.mu.Lock()
+	id, ok := h.clients[client]
+	if ok {
+		delete(h.clients, client)
+		client.closeLifecycle()
 	}
+	n := len(h.clients)
+	h.mu.Unlock()
+	if force && client.conn != nil {
+		// Close the socket itself instead of waiting for the writer to drain.
+		client.conn.Close()
+	}
+	if !ok {
+		return false
+	}
+
+	client.closeTCPBridges()
+	if client.bridge != nil {
+		client.bridge.DropClient(client)
+	}
+	client.quietLog("[%s] client email %s disconnected, total client nums %d\n", client.tag, client.Email, n)
+	h.emit("disconnect", client, id)
+	fileRelay.clientGone(client)
+	return true
+}
+
+// Send admits one message to the target client's bounded queue and returns
+// when the message has been queued or the connection has closed.
+func (h *Hub) Send(cmessage *CMessage) error {
+	if cmessage == nil || cmessage.client == nil || cmessage.message == nil {
+		if cmessage != nil {
+			cmessage.signal(errClientNotRegistered)
+		}
+		return errClientNotRegistered
+	}
+
+	if config.DebugLevel >= config.LevelDebug {
+		log.Println("client nums", h.ClientCount())
+	}
+	if config.DebugLevel >= config.LevelDebugBody {
+		md5Val, _ := md5Byte(cmessage.message.Body)
+		log.Println("nat_debug_write_client_hub", cmessage.message.ID, cmessage.message.Method, md5Val)
+	}
+
+	h.mu.RLock()
+	_, registered := h.clients[cmessage.client]
+	h.mu.RUnlock()
+	if !registered {
+		cmessage.signal(errClientNotRegistered)
+		return errClientNotRegistered
+	}
+
+	err := cmessage.client.enqueue(cmessage.message)
+	cmessage.signal(err)
+	return err
 }
 
 // Clients returns a snapshot of the currently registered clients. Callers must
@@ -214,20 +177,17 @@ func (h *Hub) Clients() []*Client {
 // Disconnect removes and closes this exact connection, not a later connection
 // with the same identity. It waits for the hub to complete the removal.
 func (h *Hub) Disconnect(client *Client) {
-	done := make(chan struct{})
-	h.disconnect <- disconnectRequest{client: client, done: done}
-	<-done
+	h.remove(client, true)
 }
 
-// ClientCount 目前登记着的客户端数量, 仅供日志/统计用。
+// ClientCount returns the number of registered clients.
 func (h *Hub) ClientCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return len(h.clients)
 }
 
-// GetClientByEmail 按email获取订阅者(裸TCP转发用, 无http头可匹配)。
-// 同email多连接时返回首个命中; 无命中返回nil。
+// GetClientByEmail returns the first subscriber matching email.
 func (h *Hub) GetClientByEmail(email string) *Client {
 	if email == "" {
 		return nil
@@ -242,14 +202,13 @@ func (h *Hub) GetClientByEmail(email string) *Client {
 	return nil
 }
 
-// GetClient 获取某一个订阅者
+// GetClient returns a subscriber matching the request headers.
 func (h *Hub) GetClient(header http.Header) *Client {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for client := range h.clients {
 		for _, s := range client.Subscribe {
 			val := header.Get(s.Key)
-			//log.Println("debug", client.Email, s.Key, s.Val, val)
 			if val != "" && val == s.Val {
 				return client
 			}

@@ -99,7 +99,6 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
 		relayForward: buildRelayForward(cfg.Forward),
 		tag:          cfg.Connect,
 	}
-	go w.hub.run()
 	go w.bridge.run()
 
 	// QUIC 直连。
@@ -244,6 +243,8 @@ func (w *wsClientConn) connect(interrupt chan os.Signal) {
 	w.logf("websocket auth and subscribe ok")
 
 	client := &Client{hub: w.hub, conn: c, send: make(chan *Message, SEND_CHAN_LEN), bridge: w.bridge, forward: w.relayForward, tag: w.tag, receive: w.cfg.Receive, uuid: w.cfg.UUID}
+	client.hub.Register(client)
+	defer client.hub.Unregister(client)
 	if w.direct != nil {
 		// 直连信令要经这条新连接收发, 每次重连都要重新挂上。
 		// 不需要在这里通告端点: 端点是收到请求时当场探测的, 不预先上报。
@@ -255,11 +256,6 @@ func (w *wsClientConn) connect(interrupt chan os.Signal) {
 		// 是 C 的 UDP 端点, websocket 重连并不会让它失效。
 		client.setUplink(w.uplink)
 	}
-	client.hub.register <- client
-	defer func() {
-		client.hub.unregister <- client
-	}()
-
 	go client.writePump()
 	done := make(chan struct{})
 	go func() { //客户端的client.readRump
@@ -274,13 +270,9 @@ func (w *wsClientConn) connect(interrupt chan os.Signal) {
 			w.logf("interrupt")
 			interruptClose = true
 
-			// Cleanly close the connection by sending a close message and then
-			// waiting (with timeout) for the server to close the connection.
-			err := c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-			if err != nil {
-				w.logf("write close: %v", err)
-				return
-			}
+			// Let writePump drain admitted messages and write the close frame; it is
+			// the sole websocket writer.
+			client.hub.Unregister(client)
 			select {
 			case <-done:
 			case <-time.After(time.Second):

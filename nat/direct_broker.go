@@ -123,7 +123,7 @@ func (b *directBroker) onPunching(c *Client, msg *Message) {
 		if err != nil {
 			return
 		}
-		rs.vps.hub.broadcast <- &CMessage{client: rs.vps, message: &Message{Type: ConnTCP, Method: METHOD_DIRECT_PUNCHING, Body: body}}
+		_ = rs.vps.hub.Send(&CMessage{client: rs.vps, message: &Message{Type: ConnTCP, Method: METHOD_DIRECT_PUNCHING, Body: body}})
 		return
 	}
 	if p.Email == "" || p.Email == c.Email {
@@ -140,7 +140,7 @@ func (b *directBroker) onPunching(c *Client, msg *Message) {
 	if err != nil {
 		return
 	}
-	peer.hub.broadcast <- &CMessage{client: peer, message: &Message{Type: ConnTCP, Method: METHOD_DIRECT_PUNCHING, Body: body}}
+	_ = peer.hub.Send(&CMessage{client: peer, message: &Message{Type: ConnTCP, Method: METHOD_DIRECT_PUNCHING, Body: body}})
 }
 
 // onRequest A 请求连接某 email: 转交给 C, 等它回端点。
@@ -188,7 +188,11 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 		replyOffer(c, msg.ID, DirectOffer{Err: "server encode punch failed"})
 		return
 	}
-	peer.hub.broadcast <- &CMessage{client: peer, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_PUNCH, Body: body}}
+	if err := peer.hub.Send(&CMessage{client: peer, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_PUNCH, Body: body}}); err != nil {
+		b.take(id)
+		replyOffer(c, msg.ID, DirectOffer{Err: fmt.Sprintf("peer %s disconnected before accepting the direct request", req.Email)})
+		return
+	}
 	log.Printf("nat direct: email %s -> %s, asked peer to listen and punch toward %v", c.Email, req.Email, reqCands)
 }
 
@@ -274,7 +278,12 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
 		replyOffer(c, msg.ID, DirectOffer{Err: "server encode relay-open failed"})
 		return
 	}
-	vps.hub.broadcast <- &CMessage{client: vps, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_RELAY_OPEN, Body: body}}
+	if err := vps.hub.Send(&CMessage{client: vps, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_RELAY_OPEN, Body: body}}); err != nil {
+		b.take(id)
+		b.dropRelay(req.Token)
+		replyOffer(c, msg.ID, DirectOffer{Err: fmt.Sprintf("relay %s disconnected before opening an endpoint", req.Via)})
+		return
+	}
 	log.Printf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
 }
 
@@ -296,7 +305,10 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 		rs.endpoint = eCands
 		log.Printf("nat direct relay: %s opened endpoint %v for %s<->%s", rs.vpsEmail, eCands, rs.aEmail, rs.cEmail)
 		// 在 VPS 上登记 A 腿(此刻已有 A 的候选): VPS 收到 A 的 nudge 后朝 A 打洞。
-		b.sendRelayLeg(rs, rs.aEmail, rs.aCands)
+		if err := b.sendRelayLeg(rs, rs.aEmail, rs.aCands); err != nil {
+			b.failRelay(rs, fmt.Sprintf("relay %s disconnected while registering requester leg", rs.vpsEmail))
+			return
+		}
 		// 两段式(A 声明了 TwoPhase): 此刻 E 已经到手, 而 C 的指纹还要绕一圈(B->C 打洞 ->
 		// C 回 d_ready), 所以先把 E 单独发给 A —— A 立刻朝 E 打洞 + nudge, 与下面那段信令
 		// 重叠。实测"等 C 的指纹"是秒级的一段, 正好盖住 A 的打洞。
@@ -325,7 +337,11 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 			b.failRelay(rs, fmt.Sprintf("no subscriber online for email %s", rs.cEmail))
 			return
 		}
-		cClient.hub.broadcast <- &CMessage{client: cClient, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_PUNCH, Body: body}}
+		if err := cClient.hub.Send(&CMessage{client: cClient, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_PUNCH, Body: body}}); err != nil {
+			b.take(id)
+			b.failRelay(rs, fmt.Sprintf("peer %s disconnected before accepting the relay request", rs.cEmail))
+			return
+		}
 
 	case relayRolePunchC:
 		if ready.Err != "" {
@@ -342,7 +358,10 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 			return
 		}
 		// 在 VPS 上登记 C 腿: VPS 收到 C 的 nudge 后朝 C 打洞。
-		b.sendRelayLeg(rs, rs.cEmail, cCands)
+		if err := b.sendRelayLeg(rs, rs.cEmail, cCands); err != nil {
+			b.failRelay(rs, fmt.Sprintf("relay %s disconnected while registering target leg", rs.vpsEmail))
+			return
+		}
 		// 把中继端点 E + C 的指纹回给 A: A 朝 E 打洞并拨号, TLS 期望 C 的指纹, e2e QUIC 经
 		// VPS 盲转发在 A<->C 完成。
 		replyOffer(rs.asker, rs.askerID, DirectOffer{
@@ -353,16 +372,16 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 
 // sendRelayLeg 通知 VPS 登记一条腿(A 或 C)的候选, 让它朝那腿打洞。复用 d_punch 的形状,
 // Relay=true + Email 标明是哪条腿。fire-and-forget(VPS 不回 d_ready)。
-func (b *directBroker) sendRelayLeg(rs *relaySession, legEmail string, cands []directCandidate) {
+func (b *directBroker) sendRelayLeg(rs *relaySession, legEmail string, cands []directCandidate) error {
 	if rs.vps == nil {
-		return
+		return errors.New("relay websocket is not connected")
 	}
 	punch := DirectPunch{PeerAddrs: cands, PeerAddr: firstAddr(cands), Token: rs.token, Email: legEmail, Relay: true}
 	body, err := encodeDirect(punch)
 	if err != nil {
-		return
+		return err
 	}
-	rs.vps.hub.broadcast <- &CMessage{client: rs.vps, message: &Message{Type: ConnTCP, Method: METHOD_DIRECT_PUNCH, Body: body}}
+	return rs.vps.hub.Send(&CMessage{client: rs.vps, message: &Message{Type: ConnTCP, Method: METHOD_DIRECT_PUNCH, Body: body}})
 }
 
 // clientByEmail 经任一在线连接的 hub 按 email 查订阅方(hub 是全局共享的)。
@@ -451,7 +470,7 @@ func replyOffer(c *Client, id uint, o DirectOffer) {
 		log.Printf("nat direct: encode offer: %v", err)
 		return
 	}
-	c.hub.broadcast <- &CMessage{client: c, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_OFFER, Body: body}}
+	_ = c.hub.Send(&CMessage{client: c, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_OFFER, Body: body}})
 }
 
 // directMaxCandidates 一方最多允许通告几个候选。

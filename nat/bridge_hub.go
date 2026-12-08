@@ -21,6 +21,13 @@ type BridgeHub struct {
 
 	// Unregister requests from clients.
 	unregister chan *Bridge
+
+	dropClient chan dropClientRequest
+}
+
+type dropClientRequest struct {
+	client *Client
+	done   chan struct{}
 }
 
 func newBridgeHub() *BridgeHub {
@@ -29,6 +36,7 @@ func newBridgeHub() *BridgeHub {
 		broadcast:  make(chan *Message),
 		register:   make(chan *Bridge),
 		unregister: make(chan *Bridge),
+		dropClient: make(chan dropClientRequest),
 		bridges:    make(map[*Bridge]bool),
 	}
 }
@@ -37,6 +45,11 @@ func (h *BridgeHub) run() {
 	for {
 		select {
 		case bridge := <-h.register:
+			if bridge.client != nil && bridge.client.isClosed() {
+				close(bridge.send)
+				bridge.conn.Close()
+				continue
+			}
 			if bridge.typ == ConnTCP && bridge.client != nil && !bridge.client.trackTCPBridge(bridge) {
 				// Registration raced with disconnect after the caller selected this client.
 				bridge.conn.Close()
@@ -51,7 +64,20 @@ func (h *BridgeHub) run() {
 			if _, ok := h.bridges[bridge]; ok {
 				delete(h.bridges, bridge)
 				close(bridge.send)
+				if bridge.client != nil && bridge.client.isClosed() {
+					bridge.conn.Close()
+				}
 			}
+		case req := <-h.dropClient:
+			for bridge := range h.bridges {
+				if bridge.client != req.client {
+					continue
+				}
+				delete(h.bridges, bridge)
+				close(bridge.send)
+				bridge.conn.Close()
+			}
+			close(req.done)
 		case message := <-h.broadcast:
 			if config.DebugLevel >= config.LevelDebug {
 				log.Println("bridge nums", len(h.bridges))
@@ -71,6 +97,11 @@ func (h *BridgeHub) run() {
 					bridge.setCloseReason(string(message.Body))
 					close(bridge.send)
 					delete(h.bridges, bridge)
+					// A normal CLOSE is a half-close: let WritePump drain queued data.
+					// A rejection must also wake the TCP reader.
+					if len(message.Body) != 0 {
+						bridge.conn.Close()
+					}
 					break Exit
 				}
 				select {
@@ -80,10 +111,19 @@ func (h *BridgeHub) run() {
 					log.Println("net_bridge_send_chan_full", message.ID)
 					close(bridge.send)
 					delete(h.bridges, bridge)
+					bridge.conn.Close()
 				}
 			}
 		}
 	}
+}
+
+// DropClient closes every bridge owned by client and waits until the bridge map
+// no longer contains any of them.
+func (h *BridgeHub) DropClient(client *Client) {
+	done := make(chan struct{})
+	h.dropClient <- dropClientRequest{client: client, done: done}
+	<-done
 }
 
 // Register 注册。typ 与 ID 组成复合键(ConnHTTP/ConnTCP)。

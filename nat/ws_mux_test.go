@@ -7,7 +7,7 @@ import (
 )
 
 func TestWebSocketMuxIsolated(t *testing.T) {
-	mux := newWebSocketMux(nil)
+	mux := newWebSocketMux(nil, nil)
 	if _, pattern := mux.Handler(httptest.NewRequest(http.MethodGet, "/ws", nil)); pattern == "" {
 		t.Fatal("WebSocket mux is missing /ws")
 	}
