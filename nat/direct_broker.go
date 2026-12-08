@@ -46,6 +46,7 @@ type directPending struct {
 	askerID  uint // A 那侧的请求 ID, 回 offer 时要原样带回, A 才能对上是哪条入口连接
 	email    string
 	deadline time.Time
+	signal   *directSignalAttempt
 
 	relay *relaySession // 非空表示这条 pending 属于一次中继会话
 	role  int           // relayRoleOpen(VPS 回 E) / relayRolePunchC(C 回候选+指纹)
@@ -58,21 +59,23 @@ const (
 
 // relaySession B 侧一次中继会话的上下文。只保存路由/协调需要的最少信息。
 type relaySession struct {
-	token    string  // 本次会话标识(A 生成)
-	asker    *Client // A
-	askerID  uint    // A 侧请求 ID
-	aEmail   string  // A 的 email(B 认证过的 c.Email)
-	cEmail   string  // 最终目标 C
-	vpsEmail string  // 中继 VPS
-	vps      *Client // VPS 连接
-	aCands   []directCandidate
-	endpoint []directCandidate // VPS 报回的中继端点 E
-	tag      string
-	encrypt  bool
+	token          string  // 本次会话标识(A 生成)
+	asker          *Client // A
+	askerID        uint    // A 侧请求 ID
+	aEmail         string  // A 的 email(B 认证过的 c.Email)
+	cEmail         string  // 最终目标 C
+	vpsEmail       string  // 中继 VPS
+	vps            *Client // VPS 连接
+	admittedTarget *Client // exact target checked by DirectAdmission, if enabled
+	aCands         []directCandidate
+	endpoint       []directCandidate // VPS 报回的中继端点 E
+	tag            string
+	encrypt        bool
 	// twoPhase A 声明了支持两段式 offer(见 DirectRequest.TwoPhase): 拿到中继端点 E 之后
 	// 先把 E 单独发给 A 让它立刻开打, C 的证书指纹到了再补一条完整 offer。
 	twoPhase bool
 	deadline time.Time
+	signal   *directSignalAttempt
 }
 
 var serverBroker = &directBroker{
@@ -143,6 +146,10 @@ func (b *directBroker) onPunching(c *Client, msg *Message) {
 	_ = peer.hub.Send(&CMessage{client: peer, message: &Message{Type: ConnTCP, Method: METHOD_DIRECT_PUNCHING, Body: body}})
 }
 
+// DirectAdmission optionally checks authenticated peers before signalling.
+// Set it before starting the server. Standalone servers can leave it nil.
+var DirectAdmission func(source, target *Client) bool
+
 // onRequest A 请求连接某 email: 转交给 C, 等它回端点。
 func (b *directBroker) onRequest(c *Client, msg *Message) {
 	var req DirectRequest
@@ -150,6 +157,13 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 		log.Printf("nat direct: bad request from email %s: %v", c.Email, err)
 		return
 	}
+	signal := newDirectSignalAttempt(c.Email, req)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			signal.finish("failed", false)
+		}
+	}()
 	if req.Email == "" || req.Token == "" || req.Endpoint == "" {
 		replyOffer(c, msg.ID, DirectOffer{Err: "incomplete direct request"})
 		return
@@ -166,7 +180,8 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 	}
 	// 中继模式: A 指定了经某 VPS(req.Via)盲转发到 C。走另一套三方协调状态机。
 	if req.Via != "" {
-		b.onRelayRequest(c, msg, req, reqCands)
+		handedOff = true
+		b.onRelayRequest(c, msg, req, reqCands, signal)
 		return
 	}
 	peer := c.hub.GetClientByEmail(req.Email)
@@ -174,9 +189,13 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 		replyOffer(c, msg.ID, DirectOffer{Err: fmt.Sprintf("no subscriber online for email %s", req.Email)})
 		return
 	}
+	if admit := DirectAdmission; admit != nil && !admit(c, peer) {
+		replyOffer(c, msg.ID, DirectOffer{Err: "inbound request denied by signalling policy"})
+		return
+	}
 
 	// 用 B 自己的 ID 与 C 通信: A 那侧的 ID 是各 A 自行采番的, 不同 A 会撞号。
-	id := b.track(c, msg.ID, req.Email)
+	id := b.track(c, msg.ID, req.Email, signal)
 	// Email 用 c.Email(B 自己认证过的身份), 不是 req 里的字段——A 没法在这里伪造成
 	// 别的 email, C 才能放心拿它去查 receive.allow 派生打洞加密密钥(见 DirectPunch
 	// 的字段注释)。
@@ -193,6 +212,7 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 		replyOffer(c, msg.ID, DirectOffer{Err: fmt.Sprintf("peer %s disconnected before accepting the direct request", req.Email)})
 		return
 	}
+	handedOff = true
 	log.Printf("nat direct: email %s -> %s, asked peer to listen and punch toward %v", c.Email, req.Email, reqCands)
 }
 
@@ -203,7 +223,7 @@ func (b *directBroker) onReady(c *Client, msg *Message) {
 		log.Printf("nat direct: bad ready from email %s: %v", c.Email, err)
 		return
 	}
-	p := b.take(msg.ID)
+	p := b.takeReady(msg.ID, c.Email)
 	if p == nil {
 		log.Printf("nat direct: ready from email %s for unknown/expired request %d", c.Email, msg.ID)
 		return
@@ -212,6 +232,8 @@ func (b *directBroker) onReady(c *Client, msg *Message) {
 		b.onRelayReady(c, p, ready)
 		return
 	}
+	result := "failed"
+	defer func() { p.signal.finish(result, true) }()
 	if ready.Err != "" {
 		replyOffer(p.asker, p.askerID, DirectOffer{Err: fmt.Sprintf("peer %s cannot accept a direct connection: %s", p.email, ready.Err)})
 		return
@@ -226,13 +248,21 @@ func (b *directBroker) onReady(c *Client, msg *Message) {
 		return
 	}
 	log.Printf("nat direct: email %s is ready with candidates %v", c.Email, readyCands)
-	replyOffer(p.asker, p.askerID, DirectOffer{
-		PeerAddrs: readyCands, PeerAddr: firstAddr(readyCands), Fingerprint: ready.Fingerprint})
+	if replyOffer(p.asker, p.askerID, DirectOffer{
+		PeerAddrs: readyCands, PeerAddr: firstAddr(readyCands), Fingerprint: ready.Fingerprint}) {
+		result = "ready"
+	}
 }
 
 // onRelayRequest A 请求经 VPS(req.Via)盲转发到 C(req.Email): 起中继会话, 先让 VPS 开
 // 中继 socket 探端点 E(见 docs/direct-relay-design.md 的信令流程)。
-func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest, aCands []directCandidate) {
+func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest, aCands []directCandidate, signal *directSignalAttempt) {
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			signal.finish("failed", false)
+		}
+	}()
 	if req.Via == c.Email {
 		replyOffer(c, msg.ID, DirectOffer{Err: "relay via cannot be self"})
 		return
@@ -251,10 +281,20 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
 		replyOffer(c, msg.ID, DirectOffer{Err: fmt.Sprintf("no subscriber online for email %s", req.Email)})
 		return
 	}
+	var admittedTarget *Client
+	if admit := DirectAdmission; admit != nil {
+		if !admit(c, target) {
+			replyOffer(c, msg.ID, DirectOffer{Err: "inbound request denied by signalling policy"})
+			return
+		}
+		admittedTarget = target
+	}
 	rs := &relaySession{
+		admittedTarget: admittedTarget,
 		token: req.Token, asker: c, askerID: msg.ID, aEmail: c.Email, cEmail: req.Email,
 		vpsEmail: req.Via, vps: vps, aCands: aCands, tag: req.Tag, encrypt: req.Encrypt,
 		twoPhase: req.TwoPhase,
+		signal:   signal,
 		deadline: time.Now().Add(directRelaySessionTTL),
 	}
 	b.mu.Lock()
@@ -284,6 +324,7 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
 		replyOffer(c, msg.ID, DirectOffer{Err: fmt.Sprintf("relay %s disconnected before opening an endpoint", req.Via)})
 		return
 	}
+	handedOff = true
 	log.Printf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
 }
 
@@ -291,22 +332,23 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
 // +证书指纹(role=punchC)。
 func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectReady) {
 	rs := p.relay
+	fail := func(reason string) { b.failRelay(rs, reason, p.role == relayRolePunchC) }
 	switch p.role {
 	case relayRoleOpen:
 		if ready.Err != "" {
-			b.failRelay(rs, fmt.Sprintf("relay %s cannot open an endpoint: %s", rs.vpsEmail, ready.Err))
+			fail(fmt.Sprintf("relay %s cannot open an endpoint: %s", rs.vpsEmail, ready.Err))
 			return
 		}
 		eCands, err := checkDirectCandidates(mergeCandidates(ready.Candidates, ready.Endpoint))
 		if err != nil {
-			b.failRelay(rs, fmt.Sprintf("relay %s reported no usable endpoint: %v", rs.vpsEmail, err))
+			fail(fmt.Sprintf("relay %s reported no usable endpoint: %v", rs.vpsEmail, err))
 			return
 		}
 		rs.endpoint = eCands
 		log.Printf("nat direct relay: %s opened endpoint %v for %s<->%s", rs.vpsEmail, eCands, rs.aEmail, rs.cEmail)
 		// 在 VPS 上登记 A 腿(此刻已有 A 的候选): VPS 收到 A 的 nudge 后朝 A 打洞。
 		if err := b.sendRelayLeg(rs, rs.aEmail, rs.aCands); err != nil {
-			b.failRelay(rs, fmt.Sprintf("relay %s disconnected while registering requester leg", rs.vpsEmail))
+			fail(fmt.Sprintf("relay %s disconnected while registering requester leg", rs.vpsEmail))
 			return
 		}
 		// 两段式(A 声明了 TwoPhase): 此刻 E 已经到手, 而 C 的指纹还要绕一圈(B->C 打洞 ->
@@ -327,45 +369,52 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 			Tag: rs.tag, Email: rs.aEmail, Encrypt: rs.encrypt, Relay: true}
 		body, err := encodeDirect(punch)
 		if err != nil {
-			b.failRelay(rs, "server encode relay punch failed")
+			fail("server encode relay punch failed")
 			return
 		}
 		id := b.trackRelay(rs, relayRolePunchC)
-		cClient := b.clientByEmail(c, rs.cEmail)
+		cClient := rs.admittedTarget
+		if cClient == nil { // standalone server, no admission hook
+			cClient = b.clientByEmail(c, rs.cEmail)
+		}
 		if cClient == nil {
 			b.take(id)
-			b.failRelay(rs, fmt.Sprintf("no subscriber online for email %s", rs.cEmail))
+			fail(fmt.Sprintf("no subscriber online for email %s", rs.cEmail))
 			return
 		}
 		if err := cClient.hub.Send(&CMessage{client: cClient, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_PUNCH, Body: body}}); err != nil {
 			b.take(id)
-			b.failRelay(rs, fmt.Sprintf("peer %s disconnected before accepting the relay request", rs.cEmail))
+			fail(fmt.Sprintf("peer %s disconnected before accepting the relay request", rs.cEmail))
 			return
 		}
 
 	case relayRolePunchC:
 		if ready.Err != "" {
-			b.failRelay(rs, fmt.Sprintf("peer %s cannot accept a relayed connection: %s", rs.cEmail, ready.Err))
+			fail(fmt.Sprintf("peer %s cannot accept a relayed connection: %s", rs.cEmail, ready.Err))
 			return
 		}
 		cCands, err := checkDirectCandidates(mergeCandidates(ready.Candidates, ready.Endpoint))
 		if err != nil {
-			b.failRelay(rs, fmt.Sprintf("peer %s reported no usable endpoint: %v", rs.cEmail, err))
+			fail(fmt.Sprintf("peer %s reported no usable endpoint: %v", rs.cEmail, err))
 			return
 		}
 		if ready.Fingerprint == "" {
-			b.failRelay(rs, fmt.Sprintf("peer %s reported no certificate fingerprint", rs.cEmail))
+			fail(fmt.Sprintf("peer %s reported no certificate fingerprint", rs.cEmail))
 			return
 		}
 		// 在 VPS 上登记 C 腿: VPS 收到 C 的 nudge 后朝 C 打洞。
 		if err := b.sendRelayLeg(rs, rs.cEmail, cCands); err != nil {
-			b.failRelay(rs, fmt.Sprintf("relay %s disconnected while registering target leg", rs.vpsEmail))
+			fail(fmt.Sprintf("relay %s disconnected while registering target leg", rs.vpsEmail))
 			return
 		}
 		// 把中继端点 E + C 的指纹回给 A: A 朝 E 打洞并拨号, TLS 期望 C 的指纹, e2e QUIC 经
 		// VPS 盲转发在 A<->C 完成。
-		replyOffer(rs.asker, rs.askerID, DirectOffer{
-			PeerAddrs: rs.endpoint, PeerAddr: firstAddr(rs.endpoint), Fingerprint: ready.Fingerprint})
+		if replyOffer(rs.asker, rs.askerID, DirectOffer{
+			PeerAddrs: rs.endpoint, PeerAddr: firstAddr(rs.endpoint), Fingerprint: ready.Fingerprint}) {
+			rs.signal.finish("ready", true)
+		} else {
+			rs.signal.finish("failed", true)
+		}
 		log.Printf("nat direct relay: session %s ready, offered endpoint %v to %s", shortToken(rs.token), rs.endpoint, rs.aEmail)
 	}
 }
@@ -407,8 +456,9 @@ func (b *directBroker) dropRelay(token string) {
 }
 
 // failRelay 中继会话任一步失败: 回错误给 A, 并摘除会话。按直连一贯约定直接失败、不兜底。
-func (b *directBroker) failRelay(rs *relaySession, reason string) {
+func (b *directBroker) failRelay(rs *relaySession, reason string, targetResponded bool) {
 	b.dropRelay(rs.token)
+	rs.signal.finish("failed", targetResponded)
 	replyOffer(rs.asker, rs.askerID, DirectOffer{Err: reason})
 }
 
@@ -430,7 +480,7 @@ func (b *directBroker) trackRelay(rs *relaySession, role int) uint {
 	return id
 }
 
-func (b *directBroker) track(asker *Client, askerID uint, email string) uint {
+func (b *directBroker) track(asker *Client, askerID uint, email string, signal *directSignalAttempt) uint {
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -443,15 +493,27 @@ func (b *directBroker) track(asker *Client, askerID uint, email string) uint {
 	}
 	b.nextID++
 	id := b.nextID
-	b.pending[id] = &directPending{asker: asker, askerID: askerID, email: email, deadline: now.Add(directPendingTTL)}
+	b.pending[id] = &directPending{asker: asker, askerID: askerID, email: email, deadline: now.Add(directPendingTTL), signal: signal}
 	return id
 }
 
 func (b *directBroker) take(id uint) *directPending {
+	return b.takeReady(id, "")
+}
+
+// takeReady only consumes the request for its authenticated responder.
+func (b *directBroker) takeReady(id uint, from string) *directPending {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	p, ok := b.pending[id]
 	if !ok {
+		return nil
+	}
+	expected := p.email
+	if p.relay != nil && p.role == relayRoleOpen {
+		expected = p.relay.vpsEmail
+	}
+	if from != "" && from != expected {
 		return nil
 	}
 	delete(b.pending, id)
@@ -461,16 +523,16 @@ func (b *directBroker) take(id uint) *directPending {
 	return p
 }
 
-func replyOffer(c *Client, id uint, o DirectOffer) {
+func replyOffer(c *Client, id uint, o DirectOffer) bool {
 	if c == nil {
-		return
+		return false
 	}
 	body, err := encodeDirect(o)
 	if err != nil {
 		log.Printf("nat direct: encode offer: %v", err)
-		return
+		return false
 	}
-	_ = c.hub.Send(&CMessage{client: c, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_OFFER, Body: body}})
+	return c.hub.Send(&CMessage{client: c, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_OFFER, Body: body}}) == nil
 }
 
 // directMaxCandidates 一方最多允许通告几个候选。
