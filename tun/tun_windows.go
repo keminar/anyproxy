@@ -106,6 +106,11 @@ func Run(ctx context.Context, cfg Config) error {
 	log.Printf("WinDivert engine up: redirect TCP 80/443 -> local :%d, DNS hijack per hosts, block-quic=%v",
 		engCfg.ProxyPort, engCfg.BlockQUIC)
 
+	// 引擎真正跑起来后才置位: proto 的 Windows dialer 靠这个标志判断要不要把出向连接的
+	// 本地源端口钉进 egress 段(只有引擎在跑、按端口段放行/捕获时, 钉端口才有意义)。
+	config.TUNWinEngineActive = true
+	defer func() { config.TUNWinEngineActive = false }()
+
 	// ctx 取消时关闭引擎(关句柄→Recv 报错→Run 返回, 同时关监听器与 guard)。
 	go func() {
 		<-ctx.Done()
