@@ -114,6 +114,7 @@ func (h *Hub) runWithLifecycle(hook func(ClientLifecycleEvent)) {
 		}
 		if ok {
 			close(client.send)
+			client.closeTCPBridges()
 			client.quietLog("[%s] client email %s disconnected, total client nums %d\n", client.tag, client.Email, n)
 			emit("disconnect", client, id)
 			// Tear down file relay routes even if the reader hasn't stopped yet.
@@ -190,6 +191,7 @@ func (h *Hub) runWithLifecycle(hook func(ClientLifecycleEvent)) {
 			}
 			h.mu.Unlock()
 			if dropped != nil {
+				dropped.closeTCPBridges()
 				emit("disconnect", dropped, droppedID)
 			}
 			cmessage.signal(err)

@@ -30,7 +30,7 @@ const (
 )
 
 // SEND_CHAN_LEN 发送通道长度
-const SEND_CHAN_LEN = 200
+const SEND_CHAN_LEN = 500
 
 // AuthMessage 认证
 type AuthMessage struct {

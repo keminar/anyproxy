@@ -37,8 +37,17 @@ func (h *BridgeHub) run() {
 	for {
 		select {
 		case bridge := <-h.register:
+			if bridge.typ == ConnTCP && bridge.client != nil && !bridge.client.trackTCPBridge(bridge) {
+				// Registration raced with disconnect after the caller selected this client.
+				bridge.conn.Close()
+				close(bridge.send)
+				continue
+			}
 			h.bridges[bridge] = true
 		case bridge := <-h.unregister:
+			if bridge.typ == ConnTCP && bridge.client != nil {
+				bridge.client.untrackTCPBridge(bridge)
+			}
 			if _, ok := h.bridges[bridge]; ok {
 				delete(h.bridges, bridge)
 				close(bridge.send)
@@ -82,4 +91,38 @@ func (h *BridgeHub) Register(c *Client, ID uint, typ uint8, conn *net.TCPConn) *
 	b := &Bridge{bridgeHub: h, reqID: ID, typ: typ, conn: conn, send: make(chan []byte, 1000), client: c, lastActive: time.Now().UnixNano()}
 	h.register <- b
 	return b
+}
+
+func (c *Client) trackTCPBridge(b *Bridge) bool {
+	c.tcpBridgeMu.Lock()
+	defer c.tcpBridgeMu.Unlock()
+	if c.tcpBridgeGone {
+		return false
+	}
+	if c.tcpBridges == nil {
+		c.tcpBridges = make(map[*Bridge]struct{})
+	}
+	c.tcpBridges[b] = struct{}{}
+	return true
+}
+
+func (c *Client) untrackTCPBridge(b *Bridge) {
+	c.tcpBridgeMu.Lock()
+	delete(c.tcpBridges, b)
+	c.tcpBridgeMu.Unlock()
+}
+
+func (c *Client) closeTCPBridges() {
+	c.tcpBridgeMu.Lock()
+	c.tcpBridgeGone = true
+	bridges := c.tcpBridges
+	c.tcpBridges = nil
+	c.tcpBridgeMu.Unlock()
+
+	for b := range bridges {
+		// Closing the TCP socket wakes blocked reads and writes. Unregister also
+		// wakes a WritePump waiting for its next message on the bridge channel.
+		b.conn.Close()
+		b.Unregister()
+	}
 }

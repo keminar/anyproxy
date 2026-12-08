@@ -93,8 +93,13 @@ func (b *Bridge) Write(p []byte) (n int, err error) {
 		log.Println("nat_debug_write_chan", msg.ID, md5Val)
 	}
 
-	cmsg := &CMessage{client: b.client, message: msg}
-	b.client.hub.broadcast <- cmsg
+	// Count bytes only after the Hub accepts the frame into this client's queue.
+	// This is not an acknowledgement from the peer.
+	done := make(chan error, 1)
+	b.client.hub.broadcast <- &CMessage{client: b.client, message: msg, done: done}
+	if err := <-done; err != nil {
+		return 0, err
+	}
 	return len(p), nil
 }
 
@@ -149,9 +154,7 @@ func (b *Bridge) WritePump() (written int64, err error) {
 
 // CopyBuffer 传输数据
 func (b *Bridge) CopyBuffer(dst io.Writer, src io.Reader, srcname string) (written int64, err error) {
-	//如果设置过大会耗内存高，4k比较合理
-	size := 4 * 1024
-	buf := make([]byte, size)
+	buf := make([]byte, 8*1024)
 	i := 0
 	for {
 		i++

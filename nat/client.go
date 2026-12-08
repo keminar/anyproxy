@@ -25,6 +25,12 @@ type Client struct {
 	// Buffered channel of outbound messages.
 	send chan *Message
 
+	// TCP bridges live as long as this exact WebSocket client. Keeping a separate
+	// set lets disconnect also close bridges that have received a TCP half-close.
+	tcpBridgeMu   sync.Mutex
+	tcpBridges    map[*Bridge]struct{}
+	tcpBridgeGone bool
+
 	// 用户
 	User string
 
