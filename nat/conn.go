@@ -70,7 +70,9 @@ var AuthLookup func(user, email string) (conf.ServerUser, bool)
 // must call register exactly once, synchronously, with its opaque Client.AuthData.
 // register returns only once the client is visible; the hook may serialize it
 // with revocation. Install the hook before starting the server.
-var ClientAdmission func(ctx context.Context, user, email, publicKey string, register func(any))
+// sourceIP is derived by clientIPOf, never directly from untrusted headers.
+// viaProxy is true even when a trusted proxy supplied no usable sourceIP.
+var ClientAdmission func(ctx context.Context, user, email, publicKey, sourceIP string, viaProxy bool, register func(any))
 
 // connSeq 服务端(B)连接序号, 用于给每条连接生成一个贯穿其生命周期的日志前缀
 // (见 serveWs 的 tag), 方便在同一 email 多次重连/并发中继时把日志行对上号。
@@ -281,7 +283,7 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
 	conn.SetReadDeadline(time.Time{})
 	client := &Client{hub: hub, bridge: bridge, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP, traceForwardWrites: true}
 	if lookup != nil && admit != nil {
-		admit(r.Context(), user.User, user.Email, publicKey, func(data any) {
+		admit(r.Context(), user.User, user.Email, publicKey, clientIP, fromProxy, func(data any) {
 			client.AuthData = data
 			hub.Register(client)
 			registered = true
