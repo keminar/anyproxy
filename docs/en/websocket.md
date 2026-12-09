@@ -195,7 +195,9 @@ Failure to probe any one path just means one fewer candidate and does not affect
 
 **Local interface addresses (IPs on NICs) are not auto-collected by default**. Such candidates only help "two machines on the same subnet", while the scenarios here are mostly cross-network — the two machines sit in different networks, separated by CGNAT or true public Internet. The reason for not auto-scanning is that a machine often has multiple NICs (physical NIC, container bridge, VPN virtual NIC, etc.), and most enumerated addresses are meaningless to the peer, only consuming slots in the server's candidate cap (see below) and interfering with troubleshooting. If the user explicitly knows which LAN segment the two machines actually share, they can use `websocket.client.direct.lanAddrs` to manually add that segment's local IP as a candidate, participating in punching/QUIC dial racing — only fill the IP, not the port (the port changes over the connection's lifetime and would be void if filled); an unreachable address times out and silently loses like other candidates, with no side effects.
 
-**Priorities only matter once multiple paths connect**, by measured RTT plus an address-type bias (effectively subtracting a bit of RTT, making it easier to win):
+**When both peers configure `lanAddrs`, direct connections also start a separate LAN attempt.** They exchange LAN addresses with the current QUIC port without waiting for public reflection or port mapping, while the regular direct attempt runs in parallel. The first attempt to complete the QUIC handshake and peer authentication wins. If LAN is unreachable, the target does not configure LAN addresses, or the broker or target is older, the regular direct attempt still works as before. This optimization does not apply to `via` relays.
+
+**Within the regular direct attempt**, if multiple candidates answer the punch probes, they are ranked by measured RTT plus an address-type bias (effectively subtracting a bit of RTT, making it easier to win):
 
 | Address type | Bias | Meaning |
 |---|---|---|

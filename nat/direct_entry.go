@@ -257,7 +257,16 @@ func (d *directPeer) newDirectSession(r conf.ClientDirect) (*directSession, erro
 	if err != nil {
 		return nil, fmt.Errorf("prepare local udp socket: %w", err)
 	}
-	token, hs, err := d.requestPeer(r)
+	if r.Via == "" {
+		if lan := d.lanCandidates(); len(lan) > 0 {
+			return d.raceLANAndDirect(tr, r, lan)
+		}
+	}
+	return d.connectDirect(context.Background(), tr, r, nil)
+}
+
+func (d *directPeer) connectDirect(ctx context.Context, tr *quic.Transport, r conf.ClientDirect, lanSent <-chan struct{}) (*directSession, error) {
+	token, hs, err := d.requestPeerContext(ctx, r, lanSent)
 	if err != nil {
 		return nil, err
 	}
@@ -302,8 +311,11 @@ func (d *directPeer) newDirectSession(r conf.ClientDirect) (*directSession, erro
 	// 多付出 N 次完整握手的成本。择优**不等所有候选**(见 pickPeerAddr)。
 	var sess *directSession
 	winner, punchErr := d.pickPeerAddr(r.Forward.Email, run)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if punchErr == nil {
-		sess, err = d.dialQUIC(tr, r.Forward.Email, winner.Addr, final.Fingerprint)
+		sess, err = d.dialQUICContext(ctx, tr, r.Forward.Email, winner.Addr, final.Fingerprint)
 	} else {
 		// 打洞全灭才退这一步: 有状态防火墙/运营商设备可能按明文特征拦了自定义 PUNCH
 		// 协议, 但同一个 socket 上真实的 QUIC Initial 包(标准 TLS 1.3 握手)不容易被
@@ -311,13 +323,23 @@ func (d *directPeer) newDirectSession(r conf.ClientDirect) (*directSession, erro
 		// 发起真实拨号竞速, 谁先握手成功用谁(见 raceQUICDial)。
 		d.logf("path selection for %s: punch all failed (%v), falling back to a quic dial race across all candidates",
 			r.Forward.Email, punchErr)
-		sess, err = d.raceQUICDial(tr, r.Forward.Email, final.Fingerprint, hs.addrs)
+		sess, err = d.raceQUICDialContext(ctx, tr, r.Forward.Email, final.Fingerprint, hs.addrs)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := d.authenticateSession(sess, token, r.Forward.Tag); err != nil {
-		_ = sess.conn.CloseWithError(0, "authentication failed")
+	return d.finishDirectDial(ctx, sess, token, r.Forward.Tag)
+}
+
+func (d *directPeer) finishDirectDial(ctx context.Context, sess *directSession, token, tag string) (*directSession, error) {
+	stop := context.AfterFunc(ctx, func() { _ = sess.conn.CloseWithError(0, "direct attempt canceled") })
+	err := d.authenticateSession(sess, token, tag)
+	stop()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		_ = sess.conn.CloseWithError(0, "authentication did not complete")
 		return nil, err
 	}
 	// 回程 datagram 的分发依赖这条 goroutine, TCP-only 的连接上它只是空转等关闭。
@@ -454,6 +476,10 @@ func (d *directPeer) registerOffer() (uint, chan DirectOffer, func()) {
 // 指纹随后补上(见 peerHandshake)。声明而不是直接发两段, 是为了老客户端仍然只收到完整
 // 的一段(见 DirectRequest.TwoPhase 的注释)。
 func (d *directPeer) requestPeer(r conf.ClientDirect) (string, *peerHandshake, error) {
+	return d.requestPeerContext(context.Background(), r, nil)
+}
+
+func (d *directPeer) requestPeerContext(ctx context.Context, r conf.ClientDirect, lanSent <-chan struct{}) (string, *peerHandshake, error) {
 	if r.UsesWebSocketRelay() {
 		return "", nil, errors.New("via: relay cannot use QUIC signalling")
 	}
@@ -470,6 +496,16 @@ func (d *directPeer) requestPeer(r conf.ClientDirect) (string, *peerHandshake, e
 	myCands, err := d.gatherCandidates()
 	if err != nil {
 		return "", nil, fmt.Errorf("determine my own quic endpoints: %w", err)
+	}
+	if lanSent != nil {
+		select {
+		case <-lanSent:
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		}
+	}
+	if ctx.Err() != nil {
+		return "", nil, ctx.Err()
 	}
 	d.setMyCandidates(myCands)
 
@@ -496,7 +532,7 @@ func (d *directPeer) requestPeer(r conf.ClientDirect) (string, *peerHandshake, e
 		return "", nil, fmt.Errorf("ask server for peer endpoint: %w", err)
 	}
 
-	first, err := waitOffer(offerCh, directOfferWait, "peer endpoint")
+	first, err := waitOfferContext(ctx, offerCh, directOfferWait, "peer endpoint")
 	if err != nil {
 		return "", nil, err
 	}
@@ -543,10 +579,18 @@ func handshakeFromOffer(first DirectOffer, ch chan DirectOffer, release func()) 
 
 // waitOffer 从 offer 通道里取一段, 超时即失败。
 func waitOffer(ch <-chan DirectOffer, timeout time.Duration, what string) (DirectOffer, error) {
+	return waitOfferContext(context.Background(), ch, timeout, what)
+}
+
+func waitOfferContext(ctx context.Context, ch <-chan DirectOffer, timeout time.Duration, what string) (DirectOffer, error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case offer := <-ch:
 		return offer, nil
-	case <-time.After(timeout):
+	case <-ctx.Done():
+		return DirectOffer{}, ctx.Err()
+	case <-timer.C:
 		return DirectOffer{}, fmt.Errorf("timed out waiting for %s from server", what)
 	}
 }
@@ -577,12 +621,16 @@ func (d *directPeer) pickPeerAddr(email string, run *punchRun) (directCandidate,
 }
 
 func (d *directPeer) dialQUIC(tr *quic.Transport, email, peerAddr, fingerprint string) (*directSession, error) {
+	return d.dialQUICContext(context.Background(), tr, email, peerAddr, fingerprint)
+}
+
+func (d *directPeer) dialQUICContext(ctx context.Context, tr *quic.Transport, email, peerAddr, fingerprint string) (*directSession, error) {
 	// udp 而不是 udp6: socket 是双栈的, IPv4 与 IPv6 候选都可能胜出。
 	udpAddr, err := net.ResolveUDPAddr("udp", peerAddr)
 	if err != nil {
 		return nil, fmt.Errorf("peer endpoint %s is not a usable address: %w", peerAddr, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), directDialWait)
+	ctx, cancel := context.WithTimeout(ctx, directDialWait)
 	defer cancel()
 	stats := &directStats{logf: d.logf}
 	conn, err := tr.Dial(ctx, udpAddr, directClientTLS(fingerprint), directQUICConfigWithStats(stats))
@@ -617,6 +665,12 @@ type directDialAttempt struct {
 // 关掉(见 drainDialRace)——这里只负责兜底最坏情况, 犯不着为一个小概率的"两条都通"
 // 场景做更复杂的比较/保留逻辑。
 func (d *directPeer) raceQUICDial(tr *quic.Transport, email, fingerprint string, cands []directCandidate, route ...directSessionRoute) (*directSession, error) {
+	return d.raceQUICDialContext(context.Background(), tr, email, fingerprint, cands, route...)
+}
+
+func (d *directPeer) raceQUICDialContext(ctx context.Context, tr *quic.Transport, email, fingerprint string, cands []directCandidate, route ...directSessionRoute) (*directSession, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	resultCh := make(chan directDialAttempt, len(cands))
 	attempted := 0
 	for _, c := range cands {
@@ -626,7 +680,7 @@ func (d *directPeer) raceQUICDial(tr *quic.Transport, email, fingerprint string,
 		attempted++
 		go func(c directCandidate) {
 			d.logf("quic dial race for %s: trying %s", email, c.Addr)
-			sess, err := d.dialQUIC(tr, email, c.Addr, fingerprint)
+			sess, err := d.dialQUICContext(ctx, tr, email, c.Addr, fingerprint)
 			resultCh <- directDialAttempt{sess: sess, addr: c.Addr, err: err}
 		}(c)
 	}

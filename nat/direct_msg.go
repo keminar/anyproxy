@@ -108,6 +108,10 @@ type DirectRequest struct {
 	// 判成 incomplete offer, 直接连不上; 声明之后, 老 A 只会在老服务端/直连路径上收到一段
 	// 完整的 offer, 行为与以前完全一致。新 A 遇老服务端同理(收不到半截 offer, 照旧一段)。
 	TwoPhase bool `json:"twoPhase,omitempty"`
+
+	// LAN starts a separate local-only attempt. Leave Endpoint/Candidates empty
+	// so an older broker rejects just this attempt without starting WAN work.
+	LAN []directCandidate `json:"lan,omitempty"`
 }
 
 // DirectPunch 服务端转交给 C 的连接请求。
@@ -144,6 +148,10 @@ type DirectPunch struct {
 	//     接受经 VPS 转来的 e2e QUIC。
 	// 详见 docs/direct-relay-design.md。
 	Relay bool `json:"relay,omitempty"`
+
+	// Local-only attempt. Older targets see no PeerAddr/PeerAddrs and reject
+	// this attempt immediately; the regular direct request is independent.
+	LAN []directCandidate `json:"lan,omitempty"`
 }
 
 // DirectRelayOpen B -> VPS: 让 VPS 为本次会话(Token)开一个专用中继 socket、探到自己的

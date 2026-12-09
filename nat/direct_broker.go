@@ -196,11 +196,18 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 			signal.finish("failed", false)
 		}
 	}()
-	if req.Email == "" || req.Token == "" || req.Endpoint == "" {
+	lanOnly := len(req.LAN) != 0
+	if req.Email == "" || req.Token == "" ||
+		(!lanOnly && req.Endpoint == "") ||
+		(lanOnly && (req.Via != "" || req.Endpoint != "" || len(req.Candidates) != 0)) {
 		replyOffer(c, msg.ID, DirectOffer{Err: "incomplete direct request"})
 		return
 	}
-	reqCands, err := checkDirectCandidates(mergeCandidates(req.Candidates, req.Endpoint))
+	announced := mergeCandidates(req.Candidates, req.Endpoint)
+	if lanOnly {
+		announced = req.LAN
+	}
+	reqCands, err := checkDirectCandidates(announced)
 	if err != nil {
 		replyOffer(c, msg.ID, DirectOffer{Err: fmt.Sprintf("requester announced no usable endpoint: %v", err)})
 		return
@@ -232,6 +239,9 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 	// 别的 email, C 才能按它查询 receive.allow 校验 UUID 证明。
 	punch := DirectPunch{PeerAddrs: reqCands, PeerAddr: firstAddr(reqCands),
 		Token: req.Token, Tag: req.Tag, Email: c.Email, Encrypt: req.Encrypt, PunchFirst: req.PunchFirst}
+	if lanOnly {
+		punch.LAN, punch.PeerAddrs, punch.PeerAddr = reqCands, nil, ""
+	}
 	body, err := encodeDirect(punch)
 	if err != nil {
 		b.take(id)

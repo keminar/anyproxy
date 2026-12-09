@@ -107,6 +107,14 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 		return
 	}
 	peerCands := mergeCandidates(p.PeerAddrs, p.PeerAddr)
+	lanOnly := len(p.LAN) != 0
+	if lanOnly {
+		if p.Relay || msg.ID == 0 || len(peerCands) != 0 {
+			reply(DirectReady{Err: "invalid LAN punch"})
+			return
+		}
+		peerCands = p.LAN
+	}
 	if p.Token == "" || len(peerCands) == 0 {
 		reply(DirectReady{Err: "incomplete punch"})
 		return
@@ -146,13 +154,23 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 		reply(DirectReady{Err: fmt.Sprintf("cannot start quic listener: %v", err)})
 		return
 	}
-	// 当场收集自己的候选: 外网地址与端口都可能已经变了, 不能用缓存。
-	myCands, err := d.gatherCandidates()
-	if err != nil {
-		reply(DirectReady{Err: fmt.Sprintf("cannot determine my own endpoints: %v", err)})
-		return
+	var myCands []directCandidate
+	if lanOnly {
+		myCands = d.lanCandidates()
+		if len(myCands) == 0 {
+			reply(DirectReady{Err: "no configured LAN endpoint"})
+			return
+		}
+	} else {
+		// 当场收集自己的候选: 外网地址与端口都可能已经变了, 不能用缓存。
+		var err error
+		myCands, err = d.gatherCandidates()
+		if err != nil {
+			reply(DirectReady{Err: fmt.Sprintf("cannot determine my own endpoints: %v", err)})
+			return
+		}
+		d.setMyCandidates(myCands)
 	}
-	d.setMyCandidates(myCands)
 	d.touchAccept()
 
 	d.tokens.putEntry(p.Token, directTokenEntry{tag: p.Tag, email: p.Email, client: c})
