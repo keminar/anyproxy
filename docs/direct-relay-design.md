@@ -1,10 +1,10 @@
 # VPS 盲转发中继(TURN 式 direct relay)
 
 > **状态:已实现(第二期)。** 控制面(via/d_relay_open/两腿登记)、数据面(专用 socket
-> 盲转发)、鉴权(e2e uuid 挑战-应答绑指纹)均已落地并有单测/全链路测试覆盖。代码落点见 §11。
+> 盲转发)、鉴权(e2e uuid 挑战-应答绑定 QUIC TLS 连接)均已落地并有单测/全链路测试覆盖。代码落点见 §11。
 > 取代了早期"VPS 两腿各终结 TLS、在中间桥接"的思路(见文末"废弃方案")。
 >
-> 实现与本文的一处措辞出入:C 不靠 A 在流里自报 email,而是用 **B 经打洞消息(DirectPunch.Email)
+> C 不靠 A 在流里自报 email,而是用 **B 经打洞消息(DirectPunch.Email)
 > 转来的、B 认证过的发起方 email** 去查 receive.allow(A 伪造不了身份),挑战-应答只走 nonce 与
 > HMAC 应答两帧。
 >
@@ -84,9 +84,9 @@ VPS 的同一个中继端点 E**,加上 B 居中牵线。所以**现有直连信
 | `d_request`(A→B) | A 加 `via=VPS`;B 见 `via` 非空即进中继模式 | `DirectRequest` 加 `Via string` |
 | `d_relay_open`(B→VPS) | **唯一新消息**:让 VPS 开一个专用 socket、问反射器拿公网端点 E、准备被 A/C 打洞 | 新增 `DirectRelayOpen` |
 | `d_ready`(VPS→B) | VPS 用它报回中继端点 E(填进 `Candidates`) | 复用,无改动 |
-| `d_punch`(B→VPS) ×2 | B 把 A、C 的候选**分两条**转给 VPS:VPS 既用它按来源 IP **识别**这是哪条腿的包,也把它当作"收到该腿 nudge 后朝哪发"的目标 | 复用其 `PeerAddrs` 形状 |
+| `d_punch`(B→VPS，ID 为 0) ×2 | B 把 A、C 的候选**分两条**转给 VPS:VPS 既用它按来源 IP **识别**这是哪条腿的包,也把它当作"收到该腿 nudge 后朝哪发"的目标 | 复用其 `PeerAddrs` 形状 |
 | `d_offer`(B→A) | 把"A 要拨的端点"填成 **E**、把 **C 的证书指纹**给 A | 复用,无改动 |
-| `d_punch`(B→C) | 让 C 打洞到 **E**(`PeerAddrs` 填 E),而非打向 A | 复用,无改动 |
+| `d_punch`(B→C，ID 非 0) | 让 C 打洞到 **E** 并回复 `d_ready` | 复用同一消息形状，携带 B 认证过的发起方 email |
 | `d_punching`(nudge) | **中继里两条腿各发一个**:居民朝 E 打完第一发后经 B 转给 VPS(B 保留发出方 email 当腿标签),VPS 收到才朝这条腿主动发包 | 复用,路由不同(见下) |
 
 > **为什么 VPS 还是需要 B 把 A/C 的候选转过去**:VPS 的中继 socket 只在两条候选 IP 之间对转,
@@ -100,7 +100,7 @@ VPS 的同一个中继端点 E**,加上 B 居中牵线。所以**现有直连信
    附上 A 自己的候选与本次 `token`。B 见 `via` 非空 → 进中继模式。
 2. `d_relay_open`(B → VPS):让 VPS 为本次 `token` **新建一个专用 UDP socket**,问反射器探到
    它的公网中继端点 **E**,准备接受来自 A、C 的打洞。VPS 用 `d_ready` 把 E 报回 B。
-3. B 用两条 `d_punch` 把候选分别转给 VPS:一条带 A 的候选、一条带 C 的候选(先向 C 发普通
+3. B 用两条 `d_punch` 把候选分别转给 VPS:一条带 A 的候选、一条带 C 的候选(先向 C 发
    `d_punch` 拿到 C 的候选与指纹)。VPS **只登记**、不发送:每登记一条腿就停着等这条腿的
    `d_punching` nudge(见下),**没有**"等不到就自己打"的兜底定时器(见 §6)。
 4. `d_offer`(B → A):把要拨的端点填成 **E**,附 **C 的证书指纹**。同时向 C 发 `d_punch`,其
@@ -116,7 +116,7 @@ VPS 的同一个中继端点 E**,加上 B 居中牵线。所以**现有直连信
    - **两条腿都通才算通**;任一腿打不到 VPS,整条中继失败(见失败语义)。
 6. 两边都通后,**A 发起 QUIC 拨号**:目的地址填 E(中继端点),TLS 期望 C 的指纹。VPS 把包
    转给 C,C 的监听收到(来源是 VPS 中继口)并 accept,QUIC 握手在 **A↔C 端到端**完成。
-7. A 在这条 e2e QUIC 流里发自己的 `email`(标签),与 C 做一次 **uuid 挑战-应答**(见鉴权,
+7. 新版两端连接时，A 在 e2e QUIC 鉴权流提交交接 token（不发送 email），与 C 做一次 **uuid 挑战-应答**(见鉴权,
    uuid 全程不上线);C 验过后放行。之后 TCP 流 / UDP 数据报都在这条 e2e QUIC 里跑,VPS 一路
    盲转发。
 
@@ -154,6 +154,8 @@ websocket:
 
 ## 4. 鉴权:关口在 C,VPS 全程盲
 
+以下描述新版端点的鉴权；旧版兼容范围见 [WebSocket 指南](websocket.md) 的 QUIC 兼容矩阵。
+
 - **A 确认对面是真 C(证书指纹,非 uuid)**:A↔C 的 **e2e QUIC-TLS** 用 C 的自签证书,A 用经 B
   下发的指纹**固定校验**。哪怕包是从 VPS 转来的,A 靠证书就能确认对面是 C——**与地址无关**,VPS
   没有 C 的私钥、冒充不了 C。数据也由这条 TLS 加密,VPS 没密钥、只见密文。
@@ -161,20 +163,10 @@ websocket:
   "C 验 A"这一个方向**("A 验 C"上面已由证书指纹负责)。A、C 本地都有 A 的 uuid(A 有自己的,
   C 的 `receive.allow` 里有 A 的——**复用现有 `receive.allow`,不新开名单**),所以不必把 uuid
   发过去,用挑战-应答证明"我知道 uuid"即可:
-  1. A 在 e2e QUIC 流里发自己的 `email`(**标签、非机密**,发了无所谓);
-  2. C 按 email 去 `receive.allow` 查到期望的 uuid,发一个随机 `nonce`;
-  3. A 回 `HMAC(uuid, nonce || C 的证书指纹)`,C 用查到的 uuid 验一遍。nonce 每次新的防重放;
-     **把 C 的证书指纹绑进 HMAC 是为防中继层重放**——VPS 是不可信中间人,若不绑指纹,一段
-     被录下的挑战-应答理论上可被 VPS 重放到"另一条它冒名顶替的连接"上;绑上 C 的指纹后,
-     应答只对"对面确是持有该证书私钥的 C"这条 e2e TLS 有效,VPS 换条连接就对不上。
-  - 这与现有 `-via relay` 的做法一致(uuid 当密钥材料、靠"用得对"证明身份,**不明发**)。
-  - 对比:现有**直连**文件传输是把 uuid 塞进 e2e 流里逐字比对(明发在 TLS 内)——对直连可接受
-    (对端就是 C),但中继里 VPS 是不可信中间人,更该用挑战-应答,连 TLS 里都不放 uuid:哪怕
-    C 的证书私钥泄露,uuid 也不跟着漏。
-- **不需要单独的 broker token**:C 的 relay 监听口只有"经 B 建好绑定 + A 的包经 VPS 转过来"
-  才够得着(随机扫描到不了),再加 C 的 `forward` 白名单把关端口,已经把未授权连接挡在外面;
-  uuid 挑战-应答独扛身份鉴权即可。要保留 token 当"更早拒非法连接"的廉价门也行——但注意
-  **token 是一次性能力值、本就设计来传输**(B 下发),传它不泄露长期秘密,和 uuid 性质不同。
+  1. B 用 `d_punch` 转达发起方 email 与一次性 token；C 不信任 QUIC 对端自报的 email。
+  2. A 在 QUIC 鉴权流提交 token；C 从 `receive.allow` 查 UUID 并发随机 nonce。
+  3. A 回 `HMAC-SHA256(UUID, nonce || TLS exporter)`，C 核对。证明与当前 TLS 连接绑定，而不只绑定证书。不发送原始 UUID。
+- **逐流检查**：直连使用同一套 QUIC 证明。连接已认证后，每个新 TCP 流、UDP 会话、文件流仍检查目标当前的 `receive.allow`；已准入的流不受影响。
 - **防注入**:VPS 的专用 socket **只在"A 的地址 ↔ C 的地址"之间对转**,其它来源地址的包直接
   丢;分配绑定必须经 B(B 已鉴权发起方)。
 
@@ -350,12 +342,10 @@ VPS 在收到 nudge 后要朝这条腿主动发包,而此刻它手里只有 B �
   回包源 IP 一致的端点，也没有固定端口被旧 binding 占用的问题。不能和 `IP:port` 形态混写。
 - **信令最大化复用现有直连信令**(见 §3 表):中继 = 两条"居民→云"打洞腿(都打向 VPS 中继端点
   E)+ B 牵线。复用 `d_request`(加 `Via` 字段)/`d_ready`/`d_punch`/`d_offer`,
-  **只新增 `d_relay_open`(B→VPS)一个消息**让 VPS 开专用 socket、探 E。B 用两条
+  `d_relay_open` 让 VPS 开专用 socket、探 E，`d_punch` 则向目标 C 交接。B 用两条
   `d_punch` 把 A、C 的候选转给 VPS,用于让 VPS 按来源 IP 识别是哪条腿、以及作为收到该腿
   `d_punching` nudge 后的发送目标(见 §3、§6)。
-- **uuid 挑战-应答绑证书指纹防中继层重放**:`HMAC(uuid, nonce || C 的证书指纹)`。VPS 是不可信
-  中间人,绑上指纹后应答只对"对面确是持有该证书私钥的 C"有效,VPS 无法把它重放到别的连接上。
-  nonce 每次新、防常规重放。可复用 [nat/direct_crypto.go](../nat/direct_crypto.go) 的派生手法。
+- **UUID 挑战应答绑定当前连接**：`HMAC-SHA256(UUID, nonce || TLS exporter)`；证书指纹仍用于 A 固定校验 C 的证书。
 
 ## 10. 待定(实现时定)
 

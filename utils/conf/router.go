@@ -212,7 +212,7 @@ type DirectForwardTarget struct {
 // ClientDirect 订阅方(A侧)的直连入口规则。
 //
 // 与 ServerForward 的区别: ServerForward 的入口在服务端(B)上、数据经 websocket 由 B 转发;
-// 这里的入口在订阅方(A)自己机器上、数据走 A<->C 直连, B 只参与交换地址的信令。
+// The subscriber (A) owns the entry listener; Via selects the data path.
 //
 // Listen 可以带协议前缀, 形如 "both://:13389"(等价的还有 "tcp://"/"udp://", 不写
 // 前缀按 tcp): 协议与要监听的地址写在一起, 一眼就能看出这个监听口子是什么协议——
@@ -228,15 +228,19 @@ type ClientDirect struct {
 	Listen  string              `yaml:"listen"`  //本机入口监听地址, 可带协议前缀, 如 ":13389"、"both://:13389"
 	Forward DirectForwardTarget `yaml:"forward"` //连去哪个订阅方、用它的哪条 forward 规则(见 DirectForwardTarget)
 
-	// Via 经这个 email 对应的订阅方(一台公网 VPS, 需开 direct.relay)做**盲转发中继**到
-	// Forward.Email(最终目标 C): A、C 各自和 VPS 打洞, QUIC/TLS 仍在 A<->C 端到端, VPS 只在
-	// 传输层盲转发不透明 UDP 包(看不到明文)。留空=直连 C(现状, 不经任何中继)。
+	// Via is empty for direct QUIC. The exact value "relay" selects the broker's
+	// WebSocket TCP relay without fallback. Other values identify a public VPS
+	// with direct.relay enabled for blind UDP forwarding of end-to-end QUIC/TLS.
 	//
 	// 适用 A、C 都在受限 CGNAT 后、彼此直连打不通、但各自能连通公网 VPS 的场景。VPS 无需为每对
 	// A-C 配 forward/direct/receive.allow, 只需一个 direct.relay 总开关。详见
 	// docs/direct-relay-design.md。
 	Via string `yaml:"via"`
 }
+
+// UsesWebSocketRelay reports whether this entry explicitly selects broker TCP relay.
+// The reserved value is exact and case-sensitive; other nonempty values are VPS emails.
+func (d ClientDirect) UsesWebSocketRelay() bool { return d.Via == "relay" }
 
 // Protocol 从 Listen 的协议前缀解出协议名; 没写前缀返回空串(WantTCP 按 tcp 处理)。
 func (d ClientDirect) Protocol() string { proto, _ := splitListenScheme(d.Listen); return proto }
@@ -306,7 +310,7 @@ type DirectSettings struct {
 	// 密钥从本次会话的一次性 token 派生(见 nat/direct_crypto.go 的 deriveDirectSessionKeys),
 	// **不依赖 uuid/receive.allow**:打洞包加密的唯一目的是防 DPI、不承担鉴权(鉴权在别处),
 	// 密钥只需"两边都有、DPI 中间盒没有"——token 由 A 生成、经服务端 B 的信令发给对端, 正好
-	// 满足。所以这是个纯开关, 打开即用, 不需要任何身份配置。
+	// 满足。这个开关不改变 QUIC 的 UUID 证明要求。
 	//
 	// 按 client 一次性开关, 不是每条 rules[] 规则单独配: 对 rules[] 端口转发与 -send/-recv
 	// 文件传输同时生效。纯 opt-in: 默认 false 时协议与之前完全一样(明文), 零行为变化。

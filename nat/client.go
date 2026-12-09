@@ -41,6 +41,7 @@ type Client struct {
 	User string
 
 	Email string
+	peerHost string // subscriber-side Host used for the authenticated WS profile
 
 	// AuthData is immutable application-owned admission data for this connection.
 	AuthData any
@@ -62,6 +63,7 @@ type Client struct {
 	// 服务端侧不存端点: 端点由对端在收到请求时当场探测并回报, 不预先缓存。
 	directMu sync.Mutex
 	direct   *directPeer
+	peerTCP  peerTCPClient // local broker TCP streams, scoped to this exact WS connection
 
 	// UDP 中继运行时(仅订阅方侧, 见 nat/relay_udp_client.go)。与 direct 一样挂在
 	// wsClientConn 上, 每次重连重新挂到新的 Client。
@@ -70,7 +72,8 @@ type Client struct {
 	// receive 仅订阅方侧: 接收文件的配置, 供文件中继在这条连接上收文件时查
 	// receive.dir/allow(见 file_relay.go 的 onFileRelayOpen)。不要求开 direct.accept——
 	// 中继路径不依赖 QUIC 直连那一套。
-	receive conf.ClientReceive
+	receive     conf.ClientReceive
+	liveReceive func(*Client) conf.ClientReceive // file/WOL relay; resolved at each open
 
 	// uuid 仅订阅方侧: 这台机器的身份凭证(websocket.client.uuid), 当自己是文件中继
 	// 发起方时用来派生会话加密密钥(见 file_relay.go 的 sendFileViaRelay)。B 完全不
@@ -119,7 +122,10 @@ func (c *Client) enqueue(message *Message) error {
 		return errClientClosed
 	case <-c.slots:
 	}
+	return c.enqueueReserved(message)
+}
 
+func (c *Client) enqueueReserved(message *Message) error {
 	c.lifecycleMu.Lock()
 	if c.closed {
 		c.lifecycleMu.Unlock()
@@ -372,6 +378,9 @@ func (c *Client) serverReadPump() {
 			md5Val, _ := md5Byte(msg.Body)
 			log.Println("nat_debug_read_from_websocket", msg.ID, msg.Method, md5Val)
 		}
+		if c.hub.peerTCP.handle(c, msg) {
+			continue
+		}
 		// 直连信令不进数据面: 服务端只转交地址, 不参与 A<->C 的字节转发。
 		if handleDirectServer(c, msg) {
 			continue
@@ -387,7 +396,8 @@ func (c *Client) serverReadPump() {
 		}
 		// 每条服务端 websocket 固定使用接入时绑定的 BridgeHub；全局状态热切换时，
 		// 旧连接不会把消息误投到新一代 bridge 表。
-		if c.bridge != nil {
+		if c.bridge != nil && (msg.Method == "" || msg.Method == METHOD_CLOSE) {
+			msg.bridgeOwner = c
 			c.bridge.broadcast <- msg
 		}
 	}
@@ -413,6 +423,9 @@ func (c *Client) localReadPump() {
 			log.Println(trace.ID(msg.ID), c.tag, "nat_local_read_from_websocket_message", msg.Method, md5Val)
 		}
 
+		if handlePeerTCPClient(c, msg) {
+			continue
+		}
 		// 直连信令(d_punch / d_offer)由直连运行时消费, 不走 bridge。
 		if handleDirectClient(c, msg) {
 			continue

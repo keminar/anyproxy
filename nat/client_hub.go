@@ -52,6 +52,7 @@ type Hub struct {
 
 	mu      sync.RWMutex
 	clients map[*Client]uint64
+	peerTCP peerTCPBroker
 }
 
 func newHub() *Hub {
@@ -122,6 +123,8 @@ func (h *Hub) remove(client *Client, force bool) bool {
 	}
 
 	client.closeTCPBridges()
+	client.peerTCP.closeAll()
+	h.peerTCP.clientGone(client)
 	if client.bridge != nil {
 		client.bridge.DropClient(client)
 	}

@@ -113,11 +113,13 @@ func dialForCreate(c *Client, msg *Message) (*net.TCPConn, error) {
 		if err == nil {
 			log.Println(trace.ID(msg.ID), c.tag, fmt.Sprintf("local tcp forward connecting to %s (entry tag %q)", target, msg.Tag))
 		}
-	} else {
+	} else if msg.Type == ConnHTTP {
 		conn = dialProxy() //创建本地与本地代理端口之间的连接
 		if conn == nil {
 			err = errors.New("dial local proxy failed")
 		}
+	} else {
+		return nil, fmt.Errorf("unsupported connection type for CREATE: %v", msg.Type)
 	}
 	if err != nil {
 		return nil, err

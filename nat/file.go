@@ -56,19 +56,6 @@ const (
 	fileCopyBuf = 256 * 1024
 )
 
-// fileAuth 直连路径专用: 发送方在 fileHead 之前先声明自己的身份, 供接收方按
-// client.receive.allow 核对(email 查表, uuid 是真正比对的凭证, 见 conf.ClientReceive)。
-//
-// 只有直连需要这一步: 中继路径的身份核对在信令握手阶段就已经用 email 查到 uuid、
-// 并用它加密了整个 msgPipe(见 nat/file_relay.go、nat/relay_crypto.go), 走到
-// recvFileOver 这一层时早已确认过对方身份, 不需要再单独声明一次。直连没有这样一次
-// 独立的握手消息, 所以借流首部自己带一份——QUIC 那条流本身已经端到端加密(自签证书
-// + 指纹固定), 明文写这两个字段不存在被 B 窃听的问题, B 全程都摸不到这条流。
-type fileAuth struct {
-	Email string `json:"email"` // 在对方 receive.allow 里查哪一条, 纯查找/备注用
-	UUID  string `json:"uuid"`  // 真正的凭证: 必须与查到的那条一致
-}
-
 // fileHead 一条 stream 传一个文件(或文件的一个分块), 这是它的首部。
 //
 // TransferID 为空是今天的"整份文件"语义, Size 就是文件总大小、Offset 恒为 0 ——
@@ -158,33 +145,8 @@ type fileConn interface {
 	SetReadDeadline(time.Time) error
 }
 
-// authorizeFileSender 读对端在流首部自报的 fileAuth 并按 client.receive.allow 核对,
-// 返回核对通过的那条 allow 配置(email 仅供日志与记账; Dir/Wol 供调用方按需使用,
-// 见 conf.AllowedSender)。收文件(recvFile)与被取文件(servePull)两条路径共用:
-// 两者的信任模型是同一个 —— allow 里配的 uuid 才是凭证, email 只是查表用。
-func authorizeFileSender(stream *quic.Stream, cfg conf.ClientReceive) (conf.AllowedSender, error) {
-	_ = stream.SetReadDeadline(time.Now().Add(30 * time.Second))
-	var auth fileAuth
-	if err := readFrame(stream, &auth, fileFrameMax); err != nil {
-		return conf.AllowedSender{}, fmt.Errorf("bad auth head: %v", err)
-	}
-	_ = stream.SetReadDeadline(time.Time{})
-
-	sender, ok := cfg.LookupSender(auth.Email)
-	// uuid 是查表得到的、本机配置的凭证, auth.UUID 是对方自报的; 两个都必须是合法
-	// uuid 格式才有资格往下比对——哪怕两边碰巧写了同一个不合法的字符串也不行, 格式
-	// 都不对的东西不能当成一次有效的身份匹配。
-	if !ok || !conf.IsValidUUID(sender.UUID) || !conf.IsValidUUID(auth.UUID) || sender.UUID != auth.UUID {
-		return conf.AllowedSender{}, fmt.Errorf("email %s is not in websocket.client.receive.allow, or its uuid does not match", auth.Email)
-	}
-	return sender, nil
-}
-
-// recvFile 处理一条文件流(直连路径的入口)。先读一段 fileAuth 核对身份(见 fileAuth
-// 的注释), 通过之后才走 fileHead/数据/fileTrailer 那套核心逻辑(recvFileOver, 与
-// 中继路径共用)。
-func (dc *directConn) recvFile(stream *quic.Stream, remote string) {
-	cfg := dc.peer.cfg.Receive
+// recvFile serves a flow after the target has admitted it using current policy.
+func (dc *directConn) recvFile(stream *quic.Stream, remote string, cfg conf.ClientReceive, sender conf.AllowedSender) {
 	logf := dc.peer.logf
 	reply := func(r fileReply) {
 		if r.Err != "" {
@@ -198,11 +160,6 @@ func (dc *directConn) recvFile(stream *quic.Stream, remote string) {
 	}
 	if cfg.ReadOnly {
 		reply(fileReply{Err: readOnlyRefusal})
-		return
-	}
-	sender, err := authorizeFileSender(stream, cfg)
-	if err != nil {
-		reply(fileReply{Err: err.Error()})
 		return
 	}
 	recvFileOver(stream, senderDir(cfg, sender), sender.Email, remote, logf, recvOpts{}, nil)
@@ -220,21 +177,13 @@ func senderDir(cfg conf.ClientReceive, sender conf.AllowedSender) string {
 // servePullStream 处理一条取件流(直连路径的入口)。身份核对与收文件那条路完全一样,
 // 之后交给两条路共用的 servePull(见 nat/file_pull.go)。取件目录不受 allow[].dir
 // 影响——那只覆盖上传落地, 取件看到的仍然是共享 Dir 下的内容(见 conf.AllowedSender.Dir)。
-func (dc *directConn) servePullStream(stream *quic.Stream, remote string) {
-	cfg := dc.peer.cfg.Receive
-	logf := dc.peer.logf
-	sender, err := authorizeFileSender(stream, cfg)
-	if err != nil {
-		logf("pull from %s: %s", remote, err)
-		_ = writeFrame(stream, filePullResp{Err: err.Error()})
-		return
-	}
-	servePull(stream, cfg, sender.Email, remote, logf)
+func (dc *directConn) servePullStream(stream *quic.Stream, remote string, cfg conf.ClientReceive, sender conf.AllowedSender) {
+	servePull(stream, cfg, sender.Email, remote, dc.peer.logf)
 }
 
 // recvFileOver 接收文件的核心逻辑, 直连/中继共用。错误一律回给发送端, 让它的退出码
-// 和输出能反映真实结果。身份核对由调用方在此之前完成(直连见 recvFile 的 fileAuth
-// 比对; 中继见 onFileRelayOpen 的 email 查 uuid + 用它解密, 解密成功本身就是身份
+// 和输出能反映真实结果。身份核对由调用方在此之前完成(直连使用 QUIC UUID 证明及逐流授权;
+// 服务端中继见 onFileRelayOpen 的 email 查 uuid + 用它解密, 解密成功本身就是身份
 // 证明)——这里只管接收本身, fromEmail 仅用于日志展示。onDone 仅一次性收文件(-recv)
 // 用来知道这个文件(不论成败)已经处理完, daemon 场景传 nil。
 func recvFileOver(conn fileConn, dir, fromEmail, remote string, logf func(string, ...interface{}), opts recvOpts, onDone func(fileReply)) {
@@ -1097,12 +1046,7 @@ func newTransferID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// sendFile 在已建立的直连上发一个文件, 返回收端存成的名字。先写一段 fileAuth 声明
-// 自己是谁(见 fileAuth 的注释), 对端凭它核对 client.receive.allow。
-//
-// 发之前先校验自己的 uuid 格式: 为空或不是合法 uuid(比如 .uuid 状态文件被手改坏了)
-// 时这份凭证本身就没有意义, 对端要么直接拒绝要么比对出一个巧合的假阳性/假阴性,
-// 不如在本地就地拒绝, 不打开这条 stream。
+// sendFile 在已建立的直连上发一个文件, 返回收端存成的名字。复用已完成 UUID 证明的连接；目标按当前 receive.allow 检查该文件流。
 func (d *directPeer) sendFile(sess *directSession, it fileItem, onProgress func(sent int64)) (string, error) {
 	stream, err := d.openFileStream(sess)
 	if err != nil {
@@ -1149,41 +1093,20 @@ func (d *directPeer) sendFileChunk(sess *directSession, it fileItem, offset, len
 	return sendFileOverRange(stream, it, offset, length, tid, chunkIdx, onProgress)
 }
 
-// openFileStream 开一条文件传输流并写好身份声明, 是 sendFile/sendFileChunk 共用的
-// 前半段(见 fileAuth 的注释)。发之前先校验自己的 uuid 格式: 为空或不是合法 uuid
-// (比如 .uuid 状态文件被手改坏了)时这份凭证本身就没有意义, 对端要么直接拒绝要么
-// 比对出一个巧合的假阳性/假阴性, 不如在本地就地拒绝, 不打开这条 stream。
+// FILE push and pull reuse the QUIC proof without sending a credential frame.
 func (d *directPeer) openFileStream(sess *directSession) (*quic.Stream, error) {
-	if !conf.IsValidUUID(d.cfg.UUID) {
-		return nil, errors.New("websocket.client.uuid is empty or not a valid uuid, refusing to send")
-	}
-	stream, err := d.openHeadedStream(sess, directStreamFile, "", directFileTag)
-	if err != nil {
-		return nil, err
-	}
-	if err := writeFrame(stream, fileAuth{Email: d.cfg.Email, UUID: d.cfg.UUID}); err != nil {
-		stream.Close()
-		return nil, fmt.Errorf("send auth: %w", err)
-	}
-	return stream, nil
+	return d.openDirectFileStream(sess, directStreamFile)
 }
 
-// openPullStream 在已建立的直连上开一条取件流, 并写好身份声明。与 sendFile 的前半段
-// 完全对称(同样的 uuid 自检、同样的 fileAuth 帧、同样的 directFileTag), 区别只在
-// Kind 和之后的字节流向。
 func (d *directPeer) openPullStream(sess *directSession) (*quic.Stream, error) {
-	if !conf.IsValidUUID(d.cfg.UUID) {
-		return nil, errors.New("websocket.client.uuid is empty or not a valid uuid, refusing to pull")
+	return d.openDirectFileStream(sess, directStreamPull)
+}
+
+func (d *directPeer) openDirectFileStream(sess *directSession, kind string) (*quic.Stream, error) {
+	if !sess.authenticated.Load() {
+		return nil, errors.New("QUIC session has not completed UUID proof")
 	}
-	stream, err := d.openHeadedStream(sess, directStreamPull, "", directFileTag)
-	if err != nil {
-		return nil, err
-	}
-	if err := writeFrame(stream, fileAuth{Email: d.cfg.Email, UUID: d.cfg.UUID}); err != nil {
-		stream.Close()
-		return nil, fmt.Errorf("send auth: %w", err)
-	}
-	return stream, nil
+	return d.openHeadedStream(sess, kind, "", directFileTag)
 }
 
 // sendFileOver 发送一整个文件, 是 sendFileOverRange 在"不分块"时的薄包装——

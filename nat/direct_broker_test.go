@@ -69,7 +69,7 @@ func newRelayBrokerFixture(t *testing.T, twoPhase bool) (*directBroker, *relaySe
 
 	rs := &relaySession{
 		token: "tok", asker: a, askerID: 7, aEmail: a.Email, cEmail: c.Email,
-		vpsEmail: vps.Email, vps: vps,
+		vpsEmail: vps.Email, vps: vps, target: c,
 		aCands: []directCandidate{{Addr: "198.51.100.1:42700", Source: candSrcReflectV4}},
 		tag:    "2222", twoPhase: twoPhase,
 		deadline: time.Now().Add(time.Minute),
@@ -102,13 +102,15 @@ func TestRelayTwoPhasePushesEndpointAheadOfFingerprint(t *testing.T) {
 		t.Fatalf("the first offer should carry the relay endpoint E, got %v", early.PeerAddrs)
 	}
 
-	legA := decodeDirectMsg[DirectPunch](t, recvDirectMsg(t, vps.send, METHOD_DIRECT_PUNCH))
-	if !legA.Relay || legA.Email != a.Email || len(legA.PeerAddrs) != 1 {
+	legMsg := recvDirectMsg(t, vps.send, METHOD_DIRECT_PUNCH)
+	legA := decodeDirectMsg[DirectPunch](t, legMsg)
+	if legMsg.ID != 0 || !legA.Relay || legA.Email != a.Email || len(legA.PeerAddrs) != 1 {
 		t.Fatalf("the VPS should learn A's leg (with its candidates) right then, got %+v", legA)
 	}
 
-	punchC := decodeDirectMsg[DirectPunch](t, recvDirectMsg(t, c.send, METHOD_DIRECT_PUNCH))
-	if !punchC.Relay || len(punchC.PeerAddrs) != 1 || punchC.PeerAddrs[0].Addr != e[0].Addr {
+	punchMsg := recvDirectMsg(t, c.send, METHOD_DIRECT_PUNCH)
+	punchC := decodeDirectMsg[DirectPunch](t, punchMsg)
+	if punchMsg.ID == 0 || punchC.Email != a.Email || !punchC.Relay || len(punchC.PeerAddrs) != 1 || punchC.PeerAddrs[0].Addr != e[0].Addr {
 		t.Fatalf("C should be asked to punch toward E, got %+v", punchC)
 	}
 
@@ -125,8 +127,8 @@ func TestRelayTwoPhasePushesEndpointAheadOfFingerprint(t *testing.T) {
 	}
 }
 
-// TestRelayOnePhaseOfferStaysSingle 没声明 TwoPhase 的 A(老客户端)只能收到**一段**完整 offer:
-// 半截 offer 会让它在"缺指纹"上直接判失败, 那就把老客户端连根打死了。
+// TestRelayOnePhaseOfferStaysSingle 未声明 TwoPhase 的 A只能收到**一段**完整 offer:
+// 只有该能力影响发送一段还是两段；broker 不参与端点证明。
 func TestRelayOnePhaseOfferStaysSingle(t *testing.T) {
 	b, rs, a, vps, c, e, cCands := newRelayBrokerFixture(t, false)
 
@@ -135,7 +137,7 @@ func TestRelayOnePhaseOfferStaysSingle(t *testing.T) {
 
 	select {
 	case m := <-a.send:
-		t.Fatalf("an old client must not receive a partial offer, got %q", m.Method)
+		t.Fatalf("a one-phase client must not receive a partial offer, got %q", m.Method)
 	case <-time.After(200 * time.Millisecond):
 	}
 
@@ -144,6 +146,6 @@ func TestRelayOnePhaseOfferStaysSingle(t *testing.T) {
 
 	full := decodeDirectMsg[DirectOffer](t, recvDirectMsg(t, a.send, METHOD_DIRECT_OFFER))
 	if full.EndpointOnly || full.Fingerprint != "fp-abc" {
-		t.Fatalf("an old client should get exactly one complete offer, got %+v", full)
+		t.Fatalf("a one-phase client should get exactly one complete offer, got %+v", full)
 	}
 }

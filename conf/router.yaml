@@ -266,7 +266,7 @@ websocket:
     key:
     # Email用于定位用户，不鉴权
     email:
-    # 这台机器的身份凭证, 只在文件传输(-send)收发双方之间用, 服务端完全不感知。
+    # 这台机器的 UUID 供端到端身份验证使用，不发送给服务端。
     # 这项不可在此配置——启动时自动生成并持久化到配置文件同目录、同名的隐藏文件
     # (这份配置若叫 router.yaml 就是 .router.uuid; 打在启动日志里), 重启不变; 同一份
     # 配置下多个 client 块(clients[])共用这一个; 用 -c 指到不同配置文件则各自独立,
@@ -281,10 +281,11 @@ websocket:
       # - tag: ssh                 # 与 websocket.server.forward[].tag / direct.rules[].forward.tag 配对
       #   target: 127.0.0.1:22     # 内网真实目标
       #   # allowRelay: false      # 可选: 设为 false 则这条 tag 只允许直连触发, 不接受服务端B中转触发
-    # ===== QUIC 直连/中继(数据不经服务端, 详见 docs/websocket.md 路径 C), 全部挂在一个 direct 块下 =====
+    # ===== QUIC direct / VPS blind relay / WebSocket TCP relay (docs/websocket.md) =====
     direct:
       # 允许别的订阅方直连本机(监听按需起, 平时不占端口); 落地目标仍受上面 forward 白名单约束
       accept: false
+      # 直连和 VPS 中继 QUIC 都要求目标 receive.allow 包含发起方 email 与 UUID。
       # 本机直连入口: 在 listen 起监听, 连接直接送给 email 对应的订阅方, 由对方按 forward.tag 查它的 forward
       # listen 可加协议前缀 tcp://(默认, 可不写) / udp:// / both://; both 适合 RDP
       # (主通道 TCP 3389 + Enhanced RDP 的 UDP 3389)
@@ -297,6 +298,11 @@ websocket:
         #                           # 而非直连。适用 A、C 都在受限 CGNAT 后彼此打不通、但各自能连通 VPS 的场景。
         #                           # QUIC/TLS 仍端到端在 A<->C, VPS 只盲转发不透明 UDP 包(看不到明文); C 侧要在
         #                           # receive.allow 里配 A 的 uuid(中继鉴权复用它)。不填=直连。详见 docs/direct-relay-design.md
+        # - listen: "127.0.0.1:12222"
+        #   forward:
+        #     email: someone@example.com
+        #     tag: ssh
+        #   via: relay             # WebSocket TCP only; no QUIC/UDP fallback. Target requires direct.accept and receive.allow.
       # encrypt: false  # true 时本机作为发起方(A)发出的打洞控制包(PUNCH/PONG)都额外加一层加密,
       #                 # 防运营商设备按明文特征串识别丢包; 纯 opt-in, 不开完全不变。按本机一次性开关
       #                 # (不是按上面每条 rules 规则单独配), 对 rules[] 与 -send/-recv 文件传输同时生效。

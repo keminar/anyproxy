@@ -170,6 +170,10 @@ func (b *fileRelayBroker) onRequest(c *Client, msg *Message) {
 		reply(fmt.Sprintf("no subscriber online for email %s", req.Email))
 		return
 	}
+	if !allowPeerSession(c, peer, nil) {
+		reply("inbound request denied by signalling policy")
+		return
+	}
 
 	b.mu.Lock()
 	b.sweepLocked(time.Now())
@@ -209,22 +213,38 @@ func (b *fileRelayBroker) forward(from *Client, msg *Message) {
 		b.mu.Unlock()
 		return // 路由已经不在了(超时清理/已关闭), 静默丢弃即可
 	}
-	// ready 是 C 回的(它是收到请求的那一端), 也就是说 from 这时候是 route.c.client,
-	// 不是下面判断方向用的 route.a.client——之前误把这行放在方向判断的分支里, 导致
-	// ready 永远不会被置真, sweepLocked 会把任何一条存活超过 15s 的路由都当"没
-	// 响应"清掉, 不管它是不是正常在传一个大文件。
-	route.ready = route.ready || msg.Method == METHOD_FILE_RELAY_READY
+	closing := false
+	switch msg.Method {
+	case METHOD_FILE_RELAY_READY:
+		if from != route.c.client || route.ready {
+			b.mu.Unlock()
+			return
+		}
+		var ready FileRelayReady
+		closing = json.Unmarshal(msg.Body, &ready) != nil || ready.Err != ""
+		route.ready = !closing
+	case METHOD_CLOSE:
+		closing = true
+	case "", METHOD_FILE_RELAY_ACK:
+		if !route.ready {
+			b.mu.Unlock()
+			return
+		}
+	default:
+		b.mu.Unlock()
+		return
+	}
 	other := route.a
 	if from == route.a.client {
 		other = route.c
 	}
-	closing := msg.Method == METHOD_CLOSE
+	if closing {
+		delete(b.routes, fileRelayKey{route.a.client, route.a.id})
+		delete(b.routes, fileRelayKey{route.c.client, route.c.id})
+	}
 	b.mu.Unlock()
 
 	_ = other.client.hub.Send(&CMessage{client: other.client, message: &Message{ID: other.id, Type: ConnFileRelay, Method: msg.Method, Body: msg.Body}})
-	if closing {
-		b.drop(route)
-	}
 }
 
 // forwardIfRouted 只有这条消息确实属于某条已建路由(数据消息, Method 为空)时才转发
@@ -370,10 +390,12 @@ func handleFileRelayClient(c *Client, msg *Message) bool {
 			pipe.onAck(int64(binary.BigEndian.Uint64(padAck(msg.Body))))
 			return true
 		}
-		pipe.push(msg.Body)
-		return true
+		if msg.Method == "" {
+			pipe.push(msg.Body)
+		}
 	}
-	return false
+	// ConnFileRelay is never a legacy HTTP/TCP CREATE, even for unknown IDs.
+	return true
 }
 
 // padAck 容错: 确认值固定 8 字节大端, 但收到短包时不能让 binary 读越界 panic。
@@ -424,14 +446,16 @@ func (s *fileRelaySession) close(errReason string) {
 // 会话密钥把 msgPipe 包一层 AEAD(见 nat/relay_crypto.go), 再按 Op 分派到收文件
 // (recvFileOver)或被取文件(servePull)——数据从这里开始就是解密后的明文, 谁能解得开
 // 本身就是身份证明, 两条分支都不需要再单独核对身份。不要求开了 direct.accept——中继
-// 路径不依赖 QUIC 直连那一套, c.receive 在建这条 websocket 连接时就已经从配置里填好
-// (见 handler.go)。
+// 路径不依赖 QUIC 直连那一套；常驻客户端每次打开文件或 WOL 流时读取当前本地配置。
 func onFileRelayOpen(c *Client, msg *Message) {
 	var req FileRelayOpen
 	if err := json.Unmarshal(msg.Body, &req); err != nil {
 		return
 	}
 	cfg := c.receive
+	if c.liveReceive != nil {
+		cfg = c.liveReceive(c)
+	}
 	logf := func(format string, args ...interface{}) {
 		log.Printf("[%s] nat file relay: %s", c.tag, fmt.Sprintf(format, args...))
 	}

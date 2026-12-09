@@ -6,10 +6,12 @@ import (
 	"time"
 )
 
-// DirectSignallingEvent is the broker's result of exchanging endpoints, not a
-// claim that the peers punched through, connected over QUIC or forwarded data.
+// DirectSignallingEvent is the broker's setup result, not proof of forwarded data.
+// For QUIC it only describes endpoint exchange, not punch-through. For websocket
+// a ready event means the destination acknowledged its local TCP dial.
 // It intentionally excludes tokens, candidate addresses and freeform errors.
 type DirectSignallingEvent struct {
+	Transport       string // empty for existing QUIC signalling, "websocket" for broker TCP
 	FromEmail       string
 	ToEmail         string
 	Result          string // ready, failed or timeout

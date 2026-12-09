@@ -31,7 +31,10 @@ func TestDirectSignallingWaitsForAuthenticatedTarget(t *testing.T) {
 	default:
 	}
 	broker.onReady(b, ready)
-	recvDirectMsg(t, a.send, METHOD_DIRECT_OFFER)
+	offer := decodeDirectMsg[DirectOffer](t, recvDirectMsg(t, a.send, METHOD_DIRECT_OFFER))
+	if offer.Err != "" || offer.Fingerprint != "fp" {
+		t.Fatalf("broker failed to forward legacy readiness: %+v", offer)
+	}
 	select {
 	case e := <-events:
 		if e.FromEmail != a.Email || e.ToEmail != b.Email || e.Result != "ready" || !e.TargetResponded {

@@ -15,7 +15,7 @@ import (
 //	B --d_punch-->   C     有人要连你: 起监听 -> 探测自己的端点 -> 朝它打洞
 //	C --d_ready-->   B     C 回自己的端点+证书指纹(或失败原因)
 //	B --d_offer-->   A     B 把 C 的端点转给 A
-//	A ==QUIC 直连==> C     A 拨号, 流首部带 token 与 port
+//	A ==QUIC 直连==> C     A 拨号, 在鉴权流上提交 token 和 tag 并应答 UUID 挑战
 //
 // A 声明 TwoPhase 且走中继(DirectRequest.Via 非空)时, 这条链更长, 而且 B 会把 offer 拆成
 // 两段发, 好让 A 的打洞与 C 的信令重叠(详见 DirectRequest.TwoPhase):
@@ -23,7 +23,7 @@ import (
 //	A --d_request(Via)--> B   A 要求经 VPS 盲转发
 //	B --d_relay_open--> VPS   VPS 开专用 socket、探到自己的公网中继端点 E
 //	B --d_offer(E, 半截)--> A **第一段**: 只有 E, 指纹还没到 —— A 立刻朝 E 打洞 + nudge
-//	B --d_punch(E)-->   C     C 朝 E 打洞, 并回自己的候选与指纹
+//	B --d_punch(E)--> C     C 朝 E 打洞, 并回自己的候选与指纹
 //	C --d_ready-->      B
 //	B --d_offer(E+指纹)--> A  **第二段**: 指纹到齐, A 按打洞结果择路拨号
 //	A ==经 VPS 盲转发==> C
@@ -36,11 +36,11 @@ import (
 // 其中 d_punch 这步是必需的: IPv6 虽然没有 NAT, 但家用路由器默认对 IPv6 开有状态
 // 防火墙、拦截主动入站, C 必须先朝 A 发包, 才能在自己这侧开出返回通道。
 const (
-	METHOD_DIRECT_REQUEST  = "d_request"  //A -> B
-	METHOD_DIRECT_PUNCH    = "d_punch"    //B -> C
-	METHOD_DIRECT_READY    = "d_ready"    //C -> B
-	METHOD_DIRECT_OFFER    = "d_offer"    //B -> A
-	METHOD_DIRECT_PUNCHING = "d_punching" //A -> B -> C: A 已开打, 让 C 现在打(见 DirectPunching)
+	METHOD_DIRECT_REQUEST  = "d_request"    // A -> B
+	METHOD_DIRECT_PUNCH    = "d_punch"      // B -> target or blind VPS
+	METHOD_DIRECT_READY    = "d_ready"      // C -> B
+	METHOD_DIRECT_OFFER    = "d_offer"      // B -> A
+	METHOD_DIRECT_PUNCHING = "d_punching"   // A -> B -> C: A 已开打, 让 C 现在打(见 DirectPunching)
 
 	// METHOD_DIRECT_RELAY_OPEN 是 VPS 盲转发中继唯一新增的信令(B -> VPS): 让 VPS 为这一对
 	// A-C 开一个专用 UDP socket、问反射器探到自己的公网中继端点 E, 用 d_ready 把 E 报回。
@@ -112,14 +112,9 @@ type DirectRequest struct {
 
 // DirectPunch 服务端转交给 C 的连接请求。
 //
-// 不带发起方的文件传输身份: 那部分声明改由 A 直接在已加密的 QUIC 流里自己带上
-// (见 nat/file.go 的 fileAuth), 不需要 B 在信令里额外转告——B 本就不该知道这些。
-//
-// 但下面的 Email 字段例外: 它不是"身份声明"本身, 只是 B 处理 onRequest 时已经必然
-// 知道的事实("c.Email 要连 req.Email")的透传, 用于 C 在打洞开始前(此时还没有任何
-// 加密通道)就能按 email 查 receive.allow 得到 A 的 uuid, 从而派生出与 A 一致的
-// 打洞会话密钥, 不需要另起一轮密钥交换。这是 B 自己认证过的 c.Email, 不是 A 自报的,
-// 不可被 A 伪造成别的 email。
+// Email is asserted by the signalling broker, not by the requester. The
+// target uses it to select a local receive.allow entry for the UUID proof;
+// signalling never conveys the UUID.
 type DirectPunch struct {
 	PeerAddrs []directCandidate `json:"peerAddrs"` //A 的全部候选端点, C 朝它们同时打洞
 	Token     string            `json:"token"`     //期望 A 出示的凭证
@@ -141,10 +136,10 @@ type DirectPunch struct {
 	PunchFirst bool `json:"punchFirst,omitempty"`
 
 	// Relay 为 true 表示这是 VPS 盲转发中继里的一条打洞腿:
-	//   - B -> VPS 时: PeerAddrs 是某个居民(A 或 C, 由 Email 标明)的候选, VPS 只登记,
+	//   - B -> VPS (消息 ID 为 0) 时: PeerAddrs 是某个居民(A 或 C, 由 Email 标明)的候选, VPS 只登记,
 	//     停着等这条腿的 nudge 才朝它主动发包(见 direct_relay.go 的 registerRelayLeg/
 	//     punchLeg), 且 VPS 不是"接受 QUIC 监听", 只盲转发。
-	//   - B -> C 时: PeerAddrs 是 VPS 的中继端点 E, C(是居民、必先发)主动朝 E 打洞并
+	//   - B -> C (消息 ID 非 0) 时: PeerAddrs 是 VPS 的中继端点 E, C(是居民、必先发)主动朝 E 打洞并
 	//     **主动**发一个 nudge(见 DirectPunching), 让 VPS 知道可以朝 C 打回来了; 之后
 	//     接受经 VPS 转来的 e2e QUIC。
 	// 详见 docs/direct-relay-design.md。

@@ -338,12 +338,12 @@ func TestFileTransferEndToEnd(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-file"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
+	if err := a.authenticateSession(sess, token, directFileTag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 
@@ -372,7 +372,7 @@ func TestFileTransferEndToEnd(t *testing.T) {
 }
 
 // 端到端: A 走真实的 QUIC 直连从 C 取一整个目录(-recv 的反向传输)。这条用例盖住的
-// 是直连那一侧独有的部分 —— 新的 pull 流 Kind、复用的 fileAuth 身份校验, 以及"同一
+// 是直连那一侧独有的部分 —— 新的 pull 流 Kind、复用的 QUIC UUID 证明, 以及"同一
 // 条 QUIC 连接上开多条流"这个复用(清单一条, 每个文件各一条)。
 func TestFilePullDirectEndToEnd(t *testing.T) {
 	shareDir := t.TempDir()
@@ -404,12 +404,12 @@ func TestFilePullDirectEndToEnd(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-pull"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
+	if err := a.authenticateSession(sess, token, directFileTag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 
@@ -480,12 +480,12 @@ func TestFileReceiveReadOnlyServesButRefusesWrites(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-readonly"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
+	if err := a.authenticateSession(sess, token, directFileTag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 
@@ -535,7 +535,7 @@ func TestFileReceiveReadOnlyServesButRefusesWrites(t *testing.T) {
 }
 
 // 取文件复用 receive.allow 那份名单, 所以不在名单里的人直连过来取也必须被挡在
-// 读任何文件之前 —— 与收文件那侧是同一个 authorizeFileSender。
+// 读任何文件之前 —— 与收文件复用同一份 QUIC 连接身份。
 func TestFilePullDirectRejectsStranger(t *testing.T) {
 	shareDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(shareDir, "secret.txt"), []byte("nope"), 0o644); err != nil {
@@ -552,26 +552,13 @@ func TestFilePullDirectRejectsStranger(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-pull-stranger"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
-		t.Fatalf("authenticate: %v", err)
-	}
-
-	conn, err := a.openPullStream(sess)
-	if err != nil {
-		t.Fatalf("open pull stream: %v", err)
-	}
-	defer conn.Close()
-	_, err = pullList(conn, "secret.txt")
-	if err == nil {
-		t.Fatal("a peer outside receive.allow must not be able to list anything")
-	}
-	if !strings.Contains(err.Error(), "receive.allow") {
-		t.Fatalf("error should mention receive.allow, got %v", err)
+	if err := a.authenticateSession(sess, token, directFileTag); err == nil || !strings.Contains(err.Error(), "receive.allow") || sess.authenticated.Load() {
+		t.Fatalf("unexpected direct file authentication result: %v", err)
 	}
 }
 
@@ -599,12 +586,12 @@ func TestDirectQUICStatsCollected(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-stats"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
+	if err := a.authenticateSession(sess, token, directFileTag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 	items, err := collectFiles([]string{srcPath})
@@ -638,20 +625,21 @@ func TestDirectQUICStatsCollected(t *testing.T) {
 // 没配 receive.dir 的对端必须明确回绝, 而不是默默丢掉 —— 发送端要能从退出码看出没传成。
 func TestFileRefusedWhenNoReceiveDir(t *testing.T) {
 	c := newAcceptPeer(t, nil) // 不设 Receive.Dir
+	c.cfg.Receive.Allow = []conf.AllowedSender{{Email: "a@example.com", UUID: testUUIDA}}
 	a := newDialPeer(t)
-	a.cfg.Email, a.cfg.UUID = "a@example.com", testUUIDA // sendFile 现在会先校验自己的 uuid 格式, 不设就走不到 receive.dir 那一步
+	a.cfg.Email, a.cfg.UUID = "a@example.com", testUUIDA
 
 	tr, err := a.ensureTransport()
 	if err != nil {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-noreceive"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
+	if err := a.authenticateSession(sess, token, directFileTag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 
@@ -676,6 +664,7 @@ func TestFileRefusedWhenNoReceiveDir(t *testing.T) {
 // 侥幸落在窗口内、掩盖了这个问题。
 func TestFileRefusedWhenNoReceiveDirLargeFile(t *testing.T) {
 	c := newAcceptPeer(t, nil) // 不设 Receive.Dir
+	c.cfg.Receive.Allow = []conf.AllowedSender{{Email: "a@example.com", UUID: testUUIDA}}
 	a := newDialPeer(t)
 	a.cfg.Email, a.cfg.UUID = "a@example.com", testUUIDA
 
@@ -684,12 +673,12 @@ func TestFileRefusedWhenNoReceiveDirLargeFile(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-noreceive-large"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
+	if err := a.authenticateSession(sess, token, directFileTag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 
@@ -721,8 +710,7 @@ func TestFileRefusedWhenNoReceiveDirLargeFile(t *testing.T) {
 	}
 }
 
-// receive.allow 限定谁能发过来。email 在直连路径下由发送方自己在 fileAuth 里声明
-// (见 nat/file.go), 但真正把关的是 uuid——一个不在列表里的 email 直接被拒。
+// The broker-handoff email must select a valid target allow entry.
 func TestFileReceiveAllowList(t *testing.T) {
 	recvDir := t.TempDir()
 	c := newAcceptPeer(t, nil)
@@ -735,19 +723,13 @@ func TestFileReceiveAllowList(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-allow"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
-		t.Fatalf("authenticate: %v", err)
-	}
-	src := filepath.Join(t.TempDir(), "x.txt")
-	os.WriteFile(src, []byte("hi"), 0o644)
-	items, _ := collectFiles([]string{src})
-	if _, err := a.sendFile(sess, items[0], nil); err == nil {
-		t.Fatal("an email outside receive.allow must be refused")
+	if err := a.authenticateSession(sess, token, directFileTag); err == nil || !strings.Contains(err.Error(), "receive.allow") || sess.authenticated.Load() {
+		t.Fatalf("unexpected direct file authentication result: %v", err)
 	}
 	if entries, _ := os.ReadDir(recvDir); len(entries) != 0 {
 		t.Fatalf("nothing should have been written, found %d entries", len(entries))
@@ -769,19 +751,13 @@ func TestFileReceiveAllowRequiresMatchingUUID(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-uuid-mismatch"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
-		t.Fatalf("authenticate: %v", err)
-	}
-	src := filepath.Join(t.TempDir(), "x.txt")
-	os.WriteFile(src, []byte("hi"), 0o644)
-	items, _ := collectFiles([]string{src})
-	if _, err := a.sendFile(sess, items[0], nil); err == nil {
-		t.Fatal("a forged uuid must be refused even if the email matches")
+	if err := a.authenticateSession(sess, token, directFileTag); err == nil || !strings.Contains(err.Error(), "peer UUID proof") || sess.authenticated.Load() {
+		t.Fatalf("unexpected direct file authentication result: %v", err)
 	}
 	if entries, _ := os.ReadDir(recvDir); len(entries) != 0 {
 		t.Fatalf("nothing should have been written, found %d entries", len(entries))
@@ -801,19 +777,13 @@ func TestFileSendRefusesEmptyUUID(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-empty-uuid"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
-		t.Fatalf("authenticate: %v", err)
-	}
-	src := filepath.Join(t.TempDir(), "x.txt")
-	os.WriteFile(src, []byte("hi"), 0o644)
-	items, _ := collectFiles([]string{src})
-	if _, err := a.sendFile(sess, items[0], nil); err == nil {
-		t.Fatal("an empty websocket.client.uuid must refuse to send")
+	if err := a.authenticateSession(sess, token, directFileTag); err == nil || !strings.Contains(err.Error(), "no valid uuid") || sess.authenticated.Load() {
+		t.Fatalf("unexpected direct file authentication result: %v", err)
 	}
 }
 
@@ -830,59 +800,36 @@ func TestFileSendRefusesMalformedOwnUUID(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-malformed-uuid"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
-		t.Fatalf("authenticate: %v", err)
-	}
-	src := filepath.Join(t.TempDir(), "x.txt")
-	os.WriteFile(src, []byte("hi"), 0o644)
-	items, _ := collectFiles([]string{src})
-	if _, err := a.sendFile(sess, items[0], nil); err == nil {
-		t.Fatal("a sender-side malformed uuid must be refused before it ever reaches the network")
+	if err := a.authenticateSession(sess, token, directFileTag); err == nil || !strings.Contains(err.Error(), "no valid uuid") || sess.authenticated.Load() {
+		t.Fatalf("unexpected direct file authentication result: %v", err)
 	}
 }
 
-// TestFileReceiveRefusesMalformedConfiguredUUID 哪怕对方自报的 uuid 跟 receive.allow
-// 里配的一字不差, 只要它本身不是合法 uuid 格式(比如配置文件被手改坏了)接收方也必须
-// 拒绝——不能让一次"巧合的字符串相等"通过身份校验。这里绕过 sendFile 自己的格式
-// 校验、手写一段 fileAuth 帧, 专门盯住接收端(recvFile)这一侧的校验。
+// A malformed allow entry must be rejected during the QUIC proof.
 func TestFileReceiveRefusesMalformedConfiguredUUID(t *testing.T) {
 	recvDir := t.TempDir()
 	c := newAcceptPeer(t, nil)
 	c.cfg.Receive = conf.ClientReceive{Dir: recvDir, Allow: []conf.AllowedSender{{Email: "a@example.com", UUID: "not-a-real-uuid"}}}
 	a := newDialPeer(t)
+	a.cfg.Email, a.cfg.UUID = "a@example.com", testUUIDA
 
 	tr, err := a.ensureTransport()
 	if err != nil {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-malformed-uuid-wire"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
-		t.Fatalf("authenticate: %v", err)
-	}
-
-	stream, err := a.openHeadedStream(sess, directStreamFile, "", directFileTag)
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	if err := writeFrame(stream, fileAuth{Email: "a@example.com", UUID: "not-a-real-uuid"}); err != nil {
-		t.Fatalf("write auth: %v", err)
-	}
-	var reply fileReply
-	if err := readFrame(stream, &reply, fileFrameMax); err != nil {
-		t.Fatalf("read reply: %v", err)
-	}
-	if reply.Err == "" {
-		t.Fatal("a matching-but-malformed uuid must still be refused")
+	if err := a.authenticateSession(sess, token, directFileTag); err == nil || !strings.Contains(err.Error(), "receive.allow") || sess.authenticated.Load() {
+		t.Fatalf("unexpected direct file authentication result: %v", err)
 	}
 	if entries, _ := os.ReadDir(recvDir); len(entries) != 0 {
 		t.Fatalf("nothing should have been written, found %d entries", len(entries))
@@ -1382,12 +1329,12 @@ func TestChunkedFileTransferDirect(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-chunk"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
+	if err := a.authenticateSession(sess, token, directFileTag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 
@@ -1468,12 +1415,12 @@ func TestChunkedFileTransferOneBadChunkFailsWholeFile(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-bad-chunk"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
+	if err := a.authenticateSession(sess, token, directFileTag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 
@@ -1715,12 +1662,12 @@ func TestDirectPeerAbortTransfer(t *testing.T) {
 		t.Fatalf("transport: %v", err)
 	}
 	const token = "test-token-abort"
-	c.tokens.put(token, directFileTag)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, directFileTag, false, ""); err != nil {
+	if err := a.authenticateSession(sess, token, directFileTag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 

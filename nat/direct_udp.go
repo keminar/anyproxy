@@ -53,7 +53,12 @@ type directConn struct {
 	peer *directPeer
 	conn *quic.Conn
 
+	authMu sync.Mutex
 	authed atomic.Bool
+	// Immutable once authed is published.
+	rosterClient          *Client
+	email                 string
+	credentialFingerprint [32]byte
 	// tag 是 authorize() 校验 token 时顺带记下的转发规则标识, 只在 authed 变 true
 	// 之前写入、之后只读——靠 authed 这个 atomic.Bool 的 store/load 提供的先后关系
 	// 保证可见性, 不需要额外加锁(与 dc.authed 的用法一致: 别处也都是先看 authed
@@ -79,29 +84,47 @@ type directUDPTarget struct {
 	conn *net.UDPConn
 }
 
-// authorize 连接级鉴权。首条 stream 必须出示服务端提前经打洞消息交给我们的一次性凭证;
-// 通过后这条连接即被标记为已认证, 后续 stream 可不带凭证, datagram 也随之放行。
-//
-// 中继连接(凭证登记时标了 relay)多一步: token 只证明"经 B 牵线", 而 VPS 不可信, 所以在同一条
-// 首条流上再做一次 uuid 挑战-应答, 确认对面确是 receive.allow 里允许的那个 A(见
-// direct_relay_auth.go)。直连不走这步, 行为与之前完全一致。
+// authorize establishes the connection identity, not permission to open an
+// application flow. Publish the identity only after successful UUID proof.
 func (dc *directConn) authorize(stream *quic.Stream, head directStreamHead) error {
-	if dc.authed.Load() {
+	alreadyAuthenticated := func() error {
+		if head.Kind == directStreamAuth {
+			return errors.New("duplicate authentication stream")
+		}
 		return nil
+	}
+	if dc.authed.Load() {
+		return alreadyAuthenticated()
+	}
+	if head.Kind != directStreamAuth {
+		return errors.New("QUIC UUID proof is required before application streams")
+	}
+	dc.authMu.Lock()
+	defer dc.authMu.Unlock()
+	if dc.authed.Load() {
+		return alreadyAuthenticated()
 	}
 	e, ok := dc.peer.tokens.take(head.Token)
 	if !ok {
 		return errors.New("token invalid or expired")
 	}
-	if e.tag != head.Tag {
-		return fmt.Errorf("token was issued for tag %q but stream asks for %q", e.tag, head.Tag)
+	if e.tag != head.Tag || e.email == "" || e.client == nil || e.client != dc.peer.client() || e.client.isClosed() {
+		return errors.New("invalid authentication handoff")
 	}
-	if e.relay {
-		if err := verifyRelayPeer(stream, dc.peer.cfg.Receive, e.email, dc.peer.fingerprint); err != nil {
-			return err
-		}
+	binding, err := directProofBinding(dc.conn)
+	if err != nil {
+		return err
 	}
-	dc.tag = e.tag // 必须在 Store(true) 之前写, 靠 authed 的 store/load 提供可见性
+	uuid, err := verifyPeerCredential(stream, dc.peer.receiveFor(e.client), e.email, binding)
+	if err != nil {
+		return err
+	}
+	dc.rosterClient, dc.email, dc.tag = e.client, e.email, e.tag
+	dc.credentialFingerprint = directCredentialFingerprint(uuid)
+	// Reject a credential removed or rotated while the challenge was in flight.
+	if _, _, err := dc.currentSender(); err != nil {
+		return err
+	}
 	dc.authed.Store(true)
 	return nil
 }
@@ -141,6 +164,9 @@ func (dc *directConn) receiveDatagrams() {
 // udpTarget 取(或新建)某个会话到内网目标的 UDP socket。新建时同样要过 forward 白名单——
 // 用的是 authorize() 时已经校验过 token 的 dc.tag, 这条连接上所有会话都落到同一个目标。
 func (dc *directConn) udpTarget(sessionID uint32) (*directUDPTarget, error) {
+	if !dc.authed.Load() {
+		return nil, errors.New("QUIC UUID proof is required before UDP associations")
+	}
 	dc.udpMu.Lock()
 	defer dc.udpMu.Unlock()
 	if dc.udpClosed {
@@ -151,6 +177,12 @@ func (dc *directConn) udpTarget(sessionID uint32) (*directUDPTarget, error) {
 	}
 	if t, ok := dc.udpSessions[sessionID]; ok {
 		return t, nil
+	}
+	if dc.tag == directFileTag {
+		return nil, errors.New("file-only authorization cannot open a UDP association")
+	}
+	if _, _, err := dc.currentSender(); err != nil {
+		return nil, err
 	}
 	// 与 TCP 通路共用同一张白名单。
 	addr, ok := dc.peer.forward[dc.tag]

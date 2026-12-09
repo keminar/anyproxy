@@ -28,6 +28,7 @@ It watches the directory, not the file itself, to be compatible with editors' at
 | `tun.blockQUIC` | `utils/dnsutil/dns.go` (takes effect on new DNS queries) |
 | `websocket.server.users` (incl. each entry's `disable`) / `allowIP` | `nat/conn.go` (auth for **newly accepted connections** reads live, `LookupUser` looks up `users` by user; connected ones unchanged — changing/disabling an account only affects its later new connections) |
 | `websocket.client.user` / `pass` / `host` / `email` / `subscribe` (incl. same-named fields inside the `clients[]` array) | `liveAuthCfg` in `nat/handler.go` (takes effect on **next reconnect**; `clients[]` is located by index, so **do not change the array order** after reload, or it may read another server's account) |
+| `websocket.client.receive` (and `clients[].receive`) | `livePeerReceive` in `nat/handler.go`: new QUIC TCP/UDP/file and WebSocket TCP/file/WOL flows on already-running targets use the current policy; established flows are unaffected. |
 
 ## Does not support hot reload (determined at startup, needs restart)
 

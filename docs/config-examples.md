@@ -362,6 +362,10 @@ websocket:
     forward:
       - tag: rdp                # 复用同一张白名单：未映射的 tag 一律拒绝
         target: 192.168.1.10:3389
+    receive:
+      allow:
+        - email: office@example.com
+          uuid: "<initiator UUID>"
 ```
 
 ```yaml

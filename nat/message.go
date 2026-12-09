@@ -27,6 +27,7 @@ const (
 	// 中继抢走推进加密字节流里 —— 结果是文件这边帧边界错位(报出离谱的帧长度), RDP
 	// 那边数据被偷走当场断线。分开 Type 之后 (ID,Type) 复合键天然不会相交。
 	ConnFileRelay uint8 = 2
+	ConnPeerTCP   uint8 = 3 // client-initiated TCP via the WebSocket broker
 )
 
 // SEND_CHAN_LEN 发送通道长度
@@ -80,6 +81,9 @@ type Message struct {
 
 	// queuedAt is local to the send queue and is not encoded by gob.
 	queuedAt time.Time
+
+	// Authenticated sender for legacy server-side bridge delivery; never encoded.
+	bridgeOwner *Client
 }
 
 func (m *Message) isTCPForwardMessage() bool {

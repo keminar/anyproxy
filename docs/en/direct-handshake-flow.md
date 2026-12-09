@@ -24,7 +24,8 @@ Messages (see `nat/direct_msg.go`):
 |---|---|---|
 | `d_request` | A → B | announce candidates + this session's token (+ `via`/`twoPhase`) |
 | `d_relay_open` | B → VPS | have the VPS open a relay socket and report endpoint E |
-| `d_punch` | B → C / B → VPS | ask C to punch toward E; or register one leg's candidates on the VPS |
+| `d_punch` | B → C | ask C to punch toward E and report readiness (nonzero message ID) |
+| `d_punch` | B → VPS | register one leg’s candidates on the blind VPS (message ID 0) |
 | `d_ready` | C/VPS → B | report candidates + cert fingerprint (empty for the VPS) |
 | `d_offer` | B → A | hand the endpoints to A; two-phase sends an "E only" half first |
 | `d_punching` | A/C → B → VPS | the punch nudge: "I already sent a packet toward you" |

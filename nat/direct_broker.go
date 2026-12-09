@@ -42,11 +42,12 @@ type directBroker struct {
 // d_ready 回来时靠 relay!=nil + role 分派到中继状态机(见 onReady), 不再走"直接回 offer 给
 // A"那条路。
 type directPending struct {
-	asker    *Client
-	askerID  uint // A 那侧的请求 ID, 回 offer 时要原样带回, A 才能对上是哪条入口连接
-	email    string
-	deadline time.Time
-	signal   *directSignalAttempt
+	asker     *Client
+	askerID   uint // A 那侧的请求 ID, 回 offer 时要原样带回, A 才能对上是哪条入口连接
+	email     string
+	deadline  time.Time
+	signal    *directSignalAttempt
+	responder *Client
 
 	relay *relaySession // 非空表示这条 pending 属于一次中继会话
 	role  int           // relayRoleOpen(VPS 回 E) / relayRolePunchC(C 回候选+指纹)
@@ -59,18 +60,18 @@ const (
 
 // relaySession B 侧一次中继会话的上下文。只保存路由/协调需要的最少信息。
 type relaySession struct {
-	token          string  // 本次会话标识(A 生成)
-	asker          *Client // A
-	askerID        uint    // A 侧请求 ID
-	aEmail         string  // A 的 email(B 认证过的 c.Email)
-	cEmail         string  // 最终目标 C
-	vpsEmail       string  // 中继 VPS
-	vps            *Client // VPS 连接
-	admittedTarget *Client // exact target checked by DirectAdmission, if enabled
-	aCands         []directCandidate
-	endpoint       []directCandidate // VPS 报回的中继端点 E
-	tag            string
-	encrypt        bool
+	token    string  // 本次会话标识(A 生成)
+	asker    *Client // A
+	askerID  uint    // A 侧请求 ID
+	aEmail   string  // A 的 email(B 认证过的 c.Email)
+	cEmail   string  // 最终目标 C
+	vpsEmail string  // 中继 VPS
+	vps      *Client // VPS 连接
+	target   *Client // exact authenticated target selected at request time
+	aCands   []directCandidate
+	endpoint []directCandidate // VPS 报回的中继端点 E
+	tag      string
+	encrypt  bool
 	// twoPhase A 声明了支持两段式 offer(见 DirectRequest.TwoPhase): 拿到中继端点 E 之后
 	// 先把 E 单独发给 A 让它立刻开打, C 的证书指纹到了再补一条完整 offer。
 	twoPhase bool
@@ -146,9 +147,40 @@ func (b *directBroker) onPunching(c *Client, msg *Message) {
 	_ = peer.hub.Send(&CMessage{client: peer, message: &Message{Type: ConnTCP, Method: METHOD_DIRECT_PUNCHING, Body: body}})
 }
 
-// DirectAdmission optionally checks authenticated peers before signalling.
-// Set it before starting the server. Standalone servers can leave it nil.
+// DirectAdmission is the legacy two-party admission hook. Prefer PeerAdmission
+// for deployments which must also authorize a VPS relay's identity.
 var DirectAdmission func(source, target *Client) bool
+
+// PeerAdmission checks the exact authenticated sessions before broker handoff.
+// relay is non-nil only for a VPS-assisted QUIC connection. Set before starting
+// the server; when set, this hook takes precedence over DirectAdmission.
+var PeerAdmission func(source, target, relay *Client) bool
+
+func allowPeerSession(source, target, relay *Client) bool {
+	if admit := PeerAdmission; admit != nil {
+		return admit(source, target, relay)
+	}
+	if admit := DirectAdmission; admit != nil {
+		return admit(source, target)
+	}
+	return true
+}
+
+// admitDirectRequest checks authenticated sessions and optional identity policy.
+// The broker is agnostic to QUIC versions and target-local UUID policy.
+func admitDirectRequest(source, target, relay *Client) error {
+	h := source.hub
+	h.mu.RLock()
+	registered := h.clients[source] != 0 && h.clients[target] != 0 && (relay == nil || h.clients[relay] != 0)
+	h.mu.RUnlock()
+	if !registered || source.Email == "" || source.isClosed() || target.isClosed() || (relay != nil && relay.isClosed()) {
+		return errors.New("direct peers are no longer authenticated")
+	}
+	if !allowPeerSession(source, target, relay) {
+		return errors.New("inbound request denied by signalling policy")
+	}
+	return nil
+}
 
 // onRequest A 请求连接某 email: 转交给 C, 等它回端点。
 func (b *directBroker) onRequest(c *Client, msg *Message) {
@@ -189,16 +221,15 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 		replyOffer(c, msg.ID, DirectOffer{Err: fmt.Sprintf("no subscriber online for email %s", req.Email)})
 		return
 	}
-	if admit := DirectAdmission; admit != nil && !admit(c, peer) {
-		replyOffer(c, msg.ID, DirectOffer{Err: "inbound request denied by signalling policy"})
+	if err := admitDirectRequest(c, peer, nil); err != nil {
+		replyOffer(c, msg.ID, DirectOffer{Err: err.Error()})
 		return
 	}
 
 	// 用 B 自己的 ID 与 C 通信: A 那侧的 ID 是各 A 自行采番的, 不同 A 会撞号。
-	id := b.track(c, msg.ID, req.Email, signal)
+	id := b.track(c, msg.ID, req.Email, signal, peer)
 	// Email 用 c.Email(B 自己认证过的身份), 不是 req 里的字段——A 没法在这里伪造成
-	// 别的 email, C 才能放心拿它去查 receive.allow 派生打洞加密密钥(见 DirectPunch
-	// 的字段注释)。
+	// 别的 email, C 才能按它查询 receive.allow 校验 UUID 证明。
 	punch := DirectPunch{PeerAddrs: reqCands, PeerAddr: firstAddr(reqCands),
 		Token: req.Token, Tag: req.Tag, Email: c.Email, Encrypt: req.Encrypt, PunchFirst: req.PunchFirst}
 	body, err := encodeDirect(punch)
@@ -223,7 +254,7 @@ func (b *directBroker) onReady(c *Client, msg *Message) {
 		log.Printf("nat direct: bad ready from email %s: %v", c.Email, err)
 		return
 	}
-	p := b.takeReady(msg.ID, c.Email)
+	p := b.takeReady(msg.ID, c)
 	if p == nil {
 		log.Printf("nat direct: ready from email %s for unknown/expired request %d", c.Email, msg.ID)
 		return
@@ -281,16 +312,12 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
 		replyOffer(c, msg.ID, DirectOffer{Err: fmt.Sprintf("no subscriber online for email %s", req.Email)})
 		return
 	}
-	var admittedTarget *Client
-	if admit := DirectAdmission; admit != nil {
-		if !admit(c, target) {
-			replyOffer(c, msg.ID, DirectOffer{Err: "inbound request denied by signalling policy"})
-			return
-		}
-		admittedTarget = target
+	if err := admitDirectRequest(c, target, vps); err != nil {
+		replyOffer(c, msg.ID, DirectOffer{Err: err.Error()})
+		return
 	}
 	rs := &relaySession{
-		admittedTarget: admittedTarget,
+		target: target,
 		token: req.Token, asker: c, askerID: msg.ID, aEmail: c.Email, cEmail: req.Email,
 		vpsEmail: req.Via, vps: vps, aCands: aCands, tag: req.Tag, encrypt: req.Encrypt,
 		twoPhase: req.TwoPhase,
@@ -308,7 +335,7 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
 	b.mu.Unlock()
 
 	// 第一步: 让 VPS 开中继 socket、探端点 E, 用 d_ready 回来(role=open)。
-	id := b.trackRelay(rs, relayRoleOpen)
+	id := b.trackRelay(rs, relayRoleOpen, vps)
 	// Email 取 c.Email(B 认证过的发起方身份), 不取 req 里的任何字段: VPS 要拿它当准入
 	// 依据(direct.relayEmail), 自报的身份当依据等于没有。
 	body, err := encodeDirect(DirectRelayOpen{Token: req.Token, Email: c.Email})
@@ -372,16 +399,12 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 			fail("server encode relay punch failed")
 			return
 		}
-		id := b.trackRelay(rs, relayRolePunchC)
-		cClient := rs.admittedTarget
-		if cClient == nil { // standalone server, no admission hook
-			cClient = b.clientByEmail(c, rs.cEmail)
-		}
-		if cClient == nil {
-			b.take(id)
+		cClient := rs.target
+		if cClient == nil || cClient.isClosed() {
 			fail(fmt.Sprintf("no subscriber online for email %s", rs.cEmail))
 			return
 		}
+		id := b.trackRelay(rs, relayRolePunchC, cClient)
 		if err := cClient.hub.Send(&CMessage{client: cClient, message: &Message{ID: id, Type: ConnTCP, Method: METHOD_DIRECT_PUNCH, Body: body}}); err != nil {
 			b.take(id)
 			fail(fmt.Sprintf("peer %s disconnected before accepting the relay request", rs.cEmail))
@@ -434,10 +457,6 @@ func (b *directBroker) sendRelayLeg(rs *relaySession, legEmail string, cands []d
 }
 
 // clientByEmail 经任一在线连接的 hub 按 email 查订阅方(hub 是全局共享的)。
-func (b *directBroker) clientByEmail(any *Client, email string) *Client {
-	return any.hub.GetClientByEmail(email)
-}
-
 // relaySession 取一个未过期的中继会话。
 func (b *directBroker) relaySession(token string) *relaySession {
 	b.mu.Lock()
@@ -463,7 +482,7 @@ func (b *directBroker) failRelay(rs *relaySession, reason string, targetResponde
 }
 
 // trackRelay 登记一条属于中继会话的 pending(等 VPS 或 C 回 d_ready)。
-func (b *directBroker) trackRelay(rs *relaySession, role int) uint {
+func (b *directBroker) trackRelay(rs *relaySession, role int, responders ...*Client) uint {
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -474,13 +493,19 @@ func (b *directBroker) trackRelay(rs *relaySession, role int) uint {
 		}
 	}
 	b.nextID++
+	if b.nextID == 0 { // ID 0 is reserved for fire-and-forget relay legs.
+		b.nextID++
+	}
 	id := b.nextID
 	b.pending[id] = &directPending{asker: rs.asker, askerID: rs.askerID, email: rs.cEmail,
 		deadline: now.Add(directPendingTTL), relay: rs, role: role}
+	if len(responders) > 0 {
+		b.pending[id].responder = responders[0]
+	}
 	return id
 }
 
-func (b *directBroker) track(asker *Client, askerID uint, email string, signal *directSignalAttempt) uint {
+func (b *directBroker) track(asker *Client, askerID uint, email string, signal *directSignalAttempt, responder *Client) uint {
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -492,28 +517,27 @@ func (b *directBroker) track(asker *Client, askerID uint, email string, signal *
 		}
 	}
 	b.nextID++
+	if b.nextID == 0 { // ID 0 is reserved for fire-and-forget relay legs.
+		b.nextID++
+	}
 	id := b.nextID
-	b.pending[id] = &directPending{asker: asker, askerID: askerID, email: email, deadline: now.Add(directPendingTTL), signal: signal}
+	b.pending[id] = &directPending{asker: asker, askerID: askerID, email: email, deadline: now.Add(directPendingTTL), signal: signal, responder: responder}
 	return id
 }
 
 func (b *directBroker) take(id uint) *directPending {
-	return b.takeReady(id, "")
+	return b.takeReady(id, nil)
 }
 
 // takeReady only consumes the request for its authenticated responder.
-func (b *directBroker) takeReady(id uint, from string) *directPending {
+func (b *directBroker) takeReady(id uint, from *Client) *directPending {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	p, ok := b.pending[id]
 	if !ok {
 		return nil
 	}
-	expected := p.email
-	if p.relay != nil && p.role == relayRoleOpen {
-		expected = p.relay.vpsEmail
-	}
-	if from != "" && from != expected {
+	if from != nil && from != p.responder {
 		return nil
 	}
 	delete(b.pending, id)

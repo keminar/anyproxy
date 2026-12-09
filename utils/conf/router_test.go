@@ -470,3 +470,21 @@ func TestWsClientDirectRelayEmail(t *testing.T) {
 		}
 	}
 }
+
+// The option is not in the schema. The production decoder still ignores old
+// harmless keys, so an old deployment can upgrade before cleaning up its YAML.
+func TestRouterIgnoresRemovedDirectManagedOption(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "router.yaml")
+	data := []byte("websocket:\n  client:\n    connect: localhost:3002\n    direct:\n      accept: true\n      managed: true\n")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	router, err := LoadRouterConfig(path)
+	if err != nil || !router.Websocket.Client.Direct.Accept {
+		t.Fatalf("obsolete key interfered with loading active settings: %v", err)
+	}
+	var strict Router
+	if err := yaml.UnmarshalStrict(data, &strict); err == nil {
+		t.Fatal("obsolete key is still in the declared configuration schema")
+	}
+}

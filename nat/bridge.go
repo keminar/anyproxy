@@ -1,6 +1,7 @@
 package nat
 
 import (
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -40,6 +41,9 @@ type Bridge struct {
 
 	// Buffered channel of outbound messages.
 	send chan []byte
+
+	// Non-nil for a broker TCP stream; stops a backpressured write on teardown.
+	peerTCPDone <-chan struct{}
 }
 
 // setCloseReason 由 bridge_hub 收到 METHOD_CLOSE 时调用, 记下对端带回的原因(可能为空)。
@@ -95,6 +99,12 @@ func (b *Bridge) Write(p []byte) (n int, err error) {
 
 	// Count bytes only after the Hub accepts the frame into this client's queue.
 	// This is not an acknowledgement from the peer.
+	if b.peerTCPDone != nil {
+		if !b.client.enqueuePeerTCPUntil(msg, peerTCPQueueWait, b.peerTCPDone) {
+			return 0, errors.New("websocket TCP relay closed or queue stalled")
+		}
+		return len(p), nil
+	}
 	if err := b.client.hub.Send(&CMessage{client: b.client, message: msg}); err != nil {
 		return 0, err
 	}

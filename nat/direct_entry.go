@@ -25,14 +25,8 @@ import (
 // websocket 重连反复创建。
 func (d *directPeer) startEntries(rules []conf.ClientDirect) {
 	for _, r := range rules {
-		if r.Listen == "" || r.Forward.Email == "" {
-			d.logf("skip direct rule with empty listen/email: %+v", r)
-			continue
-		}
-		if !r.ValidProtocol() {
-			// 写错协议名不能静默按 tcp 处理: 配了 udp 却只起 TCP, 现象是"RDP 能连但
-			// 依旧卡", 极难往配置上想。
-			d.logf("skip direct rule %s: unknown protocol %q (want tcp://, udp://, both://, or no prefix for tcp)", r.Listen, r.Protocol())
+		if err := validateDirectEntry(r); err != nil {
+			d.logf("skip direct rule %s: %v", r.Listen, err)
 			continue
 		}
 		if r.WantTCP() {
@@ -42,6 +36,24 @@ func (d *directPeer) startEntries(rules []conf.ClientDirect) {
 			go d.listenUDPEntry(r)
 		}
 	}
+}
+
+func validateDirectEntry(r conf.ClientDirect) error {
+	if r.Listen == "" || r.Forward.Email == "" {
+		return errors.New("listen and forward.email are required")
+	}
+	if !r.ValidProtocol() {
+		return fmt.Errorf("unknown listen protocol %q", r.Protocol())
+	}
+	if r.UsesWebSocketRelay() {
+		if r.WantUDP() {
+			return errors.New("via: relay requires a TCP-only listen address")
+		}
+		if !validPeerTCPDestination(r.Forward.Email, r.Forward.Tag) {
+			return errors.New("via: relay requires a valid forward.email and forward.tag")
+		}
+	}
+	return nil
 }
 
 // bindRetry 在 directListenRetryWindow 窗口内重试 try, 用于扛过 kill -HUP 平滑重启时
@@ -66,7 +78,11 @@ func (d *directPeer) listenEntry(r conf.ClientDirect) {
 		d.logf("direct entry listen %s failed: %v", r.Listen, err)
 		return
 	}
-	d.logf("direct entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
+	if r.UsesWebSocketRelay() {
+		d.logf("websocket TCP entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
+	} else {
+		d.logf("direct entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
+	}
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -78,9 +94,16 @@ func (d *directPeer) listenEntry(r conf.ClientDirect) {
 	}
 }
 
-// handleEntry 一条入口连接: 要端点 -> 直连 -> 开流 -> 搬字节。
-// 按约定这里不做中继回落, 直连不成就关掉这条连接并把原因写进日志。
+// handleEntry selects WebSocket TCP or QUIC without fallback between them.
 func (d *directPeer) handleEntry(conn net.Conn, r conf.ClientDirect) {
+	if r.UsesWebSocketRelay() {
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			d.handlePeerTCPEntry(tcp, r)
+		} else {
+			_ = conn.Close()
+		}
+		return
+	}
 	defer conn.Close()
 	id := uint(forwardInc.ID())
 	src := conn.RemoteAddr()
@@ -113,18 +136,20 @@ func (d *directPeer) openStream(r conf.ClientDirect) (*directSession, *quic.Stre
 	}
 	// 连接已在 ensureSession 里认证过, 数据流不必再带凭证。QUIC 的 stream 相互独立,
 	// 一条连接上并发多个会话不会像单条 TCP 复用那样互相队头阻塞。
+	sess.touch()
 	stream, err := d.openDataStream(sess, r.Forward.Tag)
 	if err == nil {
 		return sess, stream, nil
 	}
-	// 对端明确拒绝(配置问题, 比如 tag 没有 forward 映射)不代表连接坏了: session 留着
-	// 复用, 不重建——重建了下一条流照样会被拒, 只是白白重打一次洞。
+	// A policy or forwarding rejection is not a transport failure. Keep the
+	// connection so a later flow can be evaluated against the then-current policy.
 	var rejected *directRejectedError
 	if errors.As(err, &rejected) {
 		return nil, nil, err
 	}
-	// 连接可能已被对端关掉、空闲回收掉或超时老化, 丢弃后完整重建一次。
-	d.dropSession(r.Forward.Email, sess, route)
+	// Evict the stale path from reuse without closing established siblings.
+	// Retry once with a newly authenticated QUIC connection, never a different protocol.
+	d.retireSession(r.Forward.Email, sess, route)
 	d.logf("reusing quic session to %s failed (%v), rebuilding", r.Forward.Email, err)
 	sess, err = d.ensureSession(r)
 	if err != nil {
@@ -132,6 +157,9 @@ func (d *directPeer) openStream(r conf.ClientDirect) (*directSession, *quic.Stre
 	}
 	stream, err = d.openDataStream(sess, r.Forward.Tag)
 	if err != nil {
+		if !errors.As(err, &rejected) {
+			d.retireSession(r.Forward.Email, sess, route)
+		}
 		return nil, nil, err
 	}
 	return sess, stream, nil
@@ -140,6 +168,9 @@ func (d *directPeer) openStream(r conf.ClientDirect) (*directSession, *quic.Stre
 // ensureSession 取一条**已认证**的 QUIC 连接: 有就复用, 没有就走一遍信令 + 拨号 + 鉴权。
 // TCP 与 UDP 两条通路共用它。
 func (d *directPeer) ensureSession(r conf.ClientDirect) (*directSession, error) {
+	if r.UsesWebSocketRelay() {
+		return nil, errors.New("via: relay cannot use QUIC")
+	}
 	route := sessionRouteForRule(r)
 	if sess := d.session(r.Forward.Email, route); sess != nil {
 		return sess, nil
@@ -212,12 +243,14 @@ func (d *directPeer) ensureParallelSessions(r conf.ClientDirect, n int) ([]*dire
 // ensureParallelSessions(n>1、每条都要独立、不给复用)共用这同一段"怎么连上对面"
 // 的逻辑, 缓存要不要收编交给调用方决定。
 //
-// 底层的 connectPeer/raceQUICDial 仍会在拨通的一瞬间把连接短暂写进 d.sessions(这是
-// 它们对所有调用方统一的收尾动作, 不值得为这一个新增用途去改这两个被广泛调用的
-// 函数)——建完这里立刻用 dropSession 撤销登记, 确保方法返回时这条连接不残留在
-// reapSessions 会扫到的那张表里。
+// Do not put an unauthenticated connection in the shared session cache.
 func (d *directPeer) newDirectSession(r conf.ClientDirect) (*directSession, error) {
-	route := sessionRouteForRule(r)
+	if r.UsesWebSocketRelay() {
+		return nil, errors.New("via: relay cannot use QUIC")
+	}
+	if !conf.IsValidUUID(d.cfg.UUID) {
+		return nil, errors.New("this machine has no valid uuid for peer authentication")
+	}
 	// A 侧也需要自己的 socket: QUIC 从它拨出去, 它的端点还要报给服务端, 好让 C 朝它
 	// 打洞。没开 direct.accept 的机器在这里按需建一个; 开了的复用监听那一个。
 	tr, err := d.ensureTransport()
@@ -270,7 +303,7 @@ func (d *directPeer) newDirectSession(r conf.ClientDirect) (*directSession, erro
 	var sess *directSession
 	winner, punchErr := d.pickPeerAddr(r.Forward.Email, run)
 	if punchErr == nil {
-		sess, err = d.connectPeer(tr, r.Forward.Email, winner.Addr, final.Fingerprint, route)
+		sess, err = d.dialQUIC(tr, r.Forward.Email, winner.Addr, final.Fingerprint)
 	} else {
 		// 打洞全灭才退这一步: 有状态防火墙/运营商设备可能按明文特征拦了自定义 PUNCH
 		// 协议, 但同一个 socket 上真实的 QUIC Initial 包(标准 TLS 1.3 握手)不容易被
@@ -278,60 +311,49 @@ func (d *directPeer) newDirectSession(r conf.ClientDirect) (*directSession, erro
 		// 发起真实拨号竞速, 谁先握手成功用谁(见 raceQUICDial)。
 		d.logf("path selection for %s: punch all failed (%v), falling back to a quic dial race across all candidates",
 			r.Forward.Email, punchErr)
-		sess, err = d.raceQUICDial(tr, r.Forward.Email, final.Fingerprint, hs.addrs, route)
+		sess, err = d.raceQUICDial(tr, r.Forward.Email, final.Fingerprint, hs.addrs)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := d.authenticateSession(sess, token, r.Forward.Tag, r.Via != "", final.Fingerprint); err != nil {
-		d.dropSession(r.Forward.Email, sess, route)
+	if err := d.authenticateSession(sess, token, r.Forward.Tag); err != nil {
+		_ = sess.conn.CloseWithError(0, "authentication failed")
 		return nil, err
 	}
 	// 回程 datagram 的分发依赖这条 goroutine, TCP-only 的连接上它只是空转等关闭。
 	go d.receiveDatagrams(sess)
-	// 撤销 connectPeer/raceQUICDial 刚才做的登记: 这个方法不负责决定要不要复用,
-	// 交给调用方(ensureSession 会重新登记一次, ensureParallelSessions 不会)。
-	//
-	// 不能用 dropSession——它是给"连接确实坏了、该整个关掉重建"这个场景用的, 除了
-	// 摘缓存还会顺手把连接关掉(CloseWithError); 这里连接刚握手成功、完全健康,
-	// 只是不想让它赖在复用缓存里, 用 unregisterSession 只摘缓存记录, 不碰连接本身。
-	d.unregisterSession(r.Forward.Email, sess, route)
 	return sess, nil
 }
 
-// authenticateSession 开一条纯鉴权流出示凭证, 并等对端确认。
-//
-// 必须等确认: 认证完成前对端会丢弃 datagram, 不等就发 UDP 会静默掉包。
-//
-// 中继连接(relay=true)在出示 token 之后、等确认之前, 还要应答 C 的 uuid 挑战(见
-// direct_relay_auth.go): C 经不可信 VPS 转来, 要靠这步确认对面确是允许的 A。fingerprint 是
-// C 的证书指纹(A 用它固定 TLS, 也把它绑进应答防中继层重放)。
-func (d *directPeer) authenticateSession(sess *directSession, token string, tag string, relay bool, fingerprint string) error {
+// authenticateSession proves the UUID on a dedicated QUIC stream and waits for
+// both authentication and readiness ACKs before publishing a reusable session.
+func (d *directPeer) authenticateSession(sess *directSession, token, tag string) error {
+	if !conf.IsValidUUID(d.cfg.UUID) {
+		return errors.New("this machine has no valid uuid for peer authentication")
+	}
+	binding, err := directProofBinding(sess.conn)
+	if err != nil {
+		return err
+	}
 	stream, err := d.openHeadedStream(sess, directStreamAuth, token, tag)
 	if err != nil {
 		return fmt.Errorf("open auth stream: %w", err)
 	}
 	defer stream.Close()
-	if relay {
-		if err := answerRelayChallenge(stream, d.cfg.UUID, fingerprint); err != nil {
-			return fmt.Errorf("relay auth: %w", err)
-		}
+	defer stream.CancelRead(0)
+	_ = stream.SetWriteDeadline(time.Now().Add(2 * relayAuthWait))
+	if err := answerRelayChallenge(stream, d.cfg.UUID, binding); err != nil {
+		return fmt.Errorf("peer UUID proof: %w", err)
 	}
 	_ = stream.SetReadDeadline(time.Now().Add(directDialWait))
-	var ack [1]byte
+	var ack [2]byte
 	if _, err := io.ReadFull(stream, ack[:]); err != nil {
-		return fmt.Errorf("peer did not accept our token: %w", err)
+		return fmt.Errorf("peer did not acknowledge UUID proof and stream readiness: %w", err)
 	}
-	if ack[0] != directAuthACK {
-		return fmt.Errorf("peer returned invalid auth ack %d", ack[0])
+	if ack != [2]byte{directAuthACK, directCapReadyACK} {
+		return errors.New("peer returned invalid UUID proof/readiness acknowledgement")
 	}
-	// 新版 C 在兼容旧版单字节 ACK 的前提下追加一个能力字节。旧版 C 写完一个字节就关流，
-	// 这里会立刻读到 EOF，仍视为鉴权成功，只是不启用 ready ACK。
-	var capability [1]byte
-	if _, capErr := io.ReadFull(stream, capability[:]); capErr == nil && capability[0] == directCapReadyACK {
-		sess.streamReady.Store(true)
-	}
-	_ = stream.SetReadDeadline(time.Time{})
+	sess.authenticated.Store(true)
 	return nil
 }
 
@@ -399,7 +421,7 @@ func (h *peerHandshake) waitFinal(timeout time.Duration) (DirectOffer, error) {
 			return offer, errors.New(offer.Err)
 		}
 		offer.PeerAddrs = mergeCandidates(offer.PeerAddrs, offer.PeerAddr)
-		if offer.Fingerprint == "" || len(offer.PeerAddrs) == 0 {
+		if offer.EndpointOnly || offer.Fingerprint == "" || len(offer.PeerAddrs) == 0 {
 			return offer, errors.New("server returned an incomplete offer")
 		}
 		return offer, nil
@@ -432,14 +454,14 @@ func (d *directPeer) registerOffer() (uint, chan DirectOffer, func()) {
 // 指纹随后补上(见 peerHandshake)。声明而不是直接发两段, 是为了老客户端仍然只收到完整
 // 的一段(见 DirectRequest.TwoPhase 的注释)。
 func (d *directPeer) requestPeer(r conf.ClientDirect) (string, *peerHandshake, error) {
+	if r.UsesWebSocketRelay() {
+		return "", nil, errors.New("via: relay cannot use QUIC signalling")
+	}
 	token, err := newDirectToken()
 	if err != nil {
 		return "", nil, err
 	}
-	// 打洞加密准备放在最前面: 配置有误(uuid 缺失/非法)就直接失败, 不用先浪费一趟
-	// 候选收集与信令往返。isInitiator=true: 用自己的 uuid, 不需要查表。按 client
-	// 一次性开关(d.cfg.Direct.Encrypt), 不是按 r 这条规则单独配——同一个 uuid 身份
-	// 发起的所有打洞(direct[] 规则或 -send/-recv)共用同一个决定。
+	// 打洞加密只用本次 token 派生密钥，UUID 证明在端到端 QUIC 鉴权流上完成。
 	if errMsg := d.prepareDirectCrypto(token, d.cfg.Direct.Encrypt, true); errMsg != "" {
 		return "", nil, errors.New(errMsg)
 	}
@@ -554,22 +576,6 @@ func (d *directPeer) pickPeerAddr(email string, run *punchRun) (directCandidate,
 	return winner, nil
 }
 
-// connectPeer 按服务端给的端点与指纹建立 QUIC 连接并登记复用。信令之外的部分独立成
-// 一个方法, 便于不经 websocket 直接测试数据路径。
-func (d *directPeer) connectPeer(tr *quic.Transport, email, peerAddr, fingerprint string, route ...directSessionRoute) (*directSession, error) {
-	sess, err := d.dialQUIC(tr, email, peerAddr, fingerprint)
-	if err != nil {
-		return nil, err
-	}
-	// Token 鉴权绑定到端口；按 email+port 复用，避免已鉴权连接跨端口访问。
-	d.putSession(email, sess, route...)
-	return sess, nil
-}
-
-// dialQUIC 只做拨号, 不登记进 d.sessions。单独拆出来是给 raceQUICDial 用的: 竞速时
-// 可能不止一条候选握手成功, 只有最终选中的那条才该进 sessions 表——提前登记的话,
-// 后一条握手成功的连接会覆盖掉先登记的那条, 调用方手里攥着的"赢家"引用就和
-// sessions 表里的实际记录对不上了。
 func (d *directPeer) dialQUIC(tr *quic.Transport, email, peerAddr, fingerprint string) (*directSession, error) {
 	// udp 而不是 udp6: socket 是双栈的, IPv4 与 IPv6 候选都可能胜出。
 	udpAddr, err := net.ResolveUDPAddr("udp", peerAddr)
@@ -610,7 +616,7 @@ type directDialAttempt struct {
 // 可能不止一条候选握手成功(比如两条网络当时都通): 谁先答应谁当选, 其余晚到的一律
 // 关掉(见 drainDialRace)——这里只负责兜底最坏情况, 犯不着为一个小概率的"两条都通"
 // 场景做更复杂的比较/保留逻辑。
-func (d *directPeer) raceQUICDial(tr *quic.Transport, email, fingerprint string, cands []directCandidate, route directSessionRoute) (*directSession, error) {
+func (d *directPeer) raceQUICDial(tr *quic.Transport, email, fingerprint string, cands []directCandidate, route ...directSessionRoute) (*directSession, error) {
 	resultCh := make(chan directDialAttempt, len(cands))
 	attempted := 0
 	for _, c := range cands {
@@ -636,7 +642,9 @@ func (d *directPeer) raceQUICDial(tr *quic.Transport, email, fingerprint string,
 			continue
 		}
 		d.logf("quic dial race for %s: %s answered first, using it", email, r.addr)
-		d.putSession(email, r.sess, route)
+		if len(route) != 0 {
+			d.putSession(email, r.sess, route...)
+		}
 		// 剩下还在飞的拨号不用等在这里: 赢家已经能用了, 让它们在后台各自收尾。
 		go d.drainDialRace(email, r.addr, resultCh, attempted-i-1)
 		return r.sess, nil
@@ -680,11 +688,14 @@ func (d *directPeer) openStreamWithHead(sess *directSession, head directStreamHe
 
 // openDataStream 在新版对端上等待 ready ACK。这个往返既确认 C 已成功 dial 落地目标，也能
 // 识别“VPS 已重启、A 却还缓存着指向旧 relay binding 的 QUIC session”：旧路径上本地开流
-// 可能成功，但 ACK 不会回来，调用方随后会 dropSession 并完整重建一次。
+// 可能成功，但 ACK 不会回来，调用方随后会换一条已认证的 QUIC 连接重试。
 func (d *directPeer) openDataStream(sess *directSession, tag string) (*quic.Stream, error) {
-	head := directStreamHead{Kind: directStreamData, Tag: tag, Ready: sess.streamReady.Load()}
+	if !sess.authenticated.Load() {
+		return nil, errors.New("QUIC session has not completed UUID proof")
+	}
+	head := directStreamHead{Kind: directStreamData, Tag: tag, Ready: true}
 	stream, err := d.openStreamWithHead(sess, head)
-	if err != nil || !head.Ready {
+	if err != nil {
 		return stream, err
 	}
 	_ = stream.SetReadDeadline(time.Now().Add(directDialWait))
@@ -720,7 +731,7 @@ func (d *directPeer) openDataStream(sess *directSession, tag string) (*quic.Stre
 
 // directRejectedError C 明确拒绝了这条数据流(比如 tag 没有 forward 映射、落地目标拨不通)。
 // 这是对端的配置/落地问题, 不是这条 QUIC 连接坏了——调用方(见 openStream)不应据此
-// dropSession 重建, 那只会白白重打一次洞, 下一条流照样被拒。
+// 重建连接, 那只会白白重打一次洞, 下一条流照样被拒。
 type directRejectedError struct {
 	reason string
 }
@@ -777,8 +788,29 @@ func (d *directPeer) session(email string, route ...directSessionRoute) *directS
 
 func (d *directPeer) putSession(email string, s *directSession, route ...directSessionRoute) {
 	d.mu.Lock()
-	d.sessions[sessionKey(email, route...)] = s
+	key := sessionKey(email, route...)
+	if previous := d.sessions[key]; previous != nil && previous != s {
+		d.markRetiredLocked(previous)
+	}
+	d.sessions[key] = s
 	d.mu.Unlock()
+}
+
+func (d *directPeer) markRetiredLocked(s *directSession) {
+	if d.retired == nil {
+		d.retired = make(map[*directSession]struct{})
+	}
+	d.retired[s] = struct{}{}
+}
+
+func (d *directPeer) retireSession(email string, s *directSession, route directSessionRoute) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	key := sessionKey(email, route)
+	if d.sessions[key] == s {
+		delete(d.sessions, key)
+		d.markRetiredLocked(s)
+	}
 }
 
 // reapSessions 周期性关掉不再使用的 QUIC 连接。
@@ -806,6 +838,14 @@ func (d *directPeer) reapSessions() {
 				d.logf("closing idle quic session to %s (idle %s)", email, s.idleFor().Round(time.Second))
 				_ = s.conn.CloseWithError(0, "idle")
 			}(email, s)
+		}
+		for s := range d.retired {
+			if s.conn.Context().Err() != nil {
+				delete(d.retired, s)
+			} else if s.idleFor() > directSessionIdle {
+				delete(d.retired, s)
+				go s.conn.CloseWithError(0, "idle retired connection")
+			}
 		}
 		d.mu.Unlock()
 	}
@@ -836,33 +876,5 @@ func (d *directPeer) logUDPTraffic() {
 		d.logf("direct udp %s -> email %s: sessions=%d up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
 			e.rule.Listen, e.rule.Forward.Email, e.sessionCount(),
 			snap.UpBytes, snap.UpPkts, snap.UpRate, snap.DownBytes, snap.DownPkts, snap.DownRate)
-	}
-}
-
-// unregisterSession 只把这一条记录从复用缓存里摘掉(前提是它还在里面), 完全不碰底层
-// 连接——专供 newDirectSession 在一条全新连接刚握手成功时用: 这条连接是健康的, 只是
-// 不该被当成"可复用的那一条"留在缓存里(调用方要么马上用 putSession 重新登记一次,
-// 要么就是要拿去单独使用, 见 ensureSession/ensureParallelSessions)。跟 dropSession
-// 不是一回事: 那个是给连接确实坏了、要整个关掉重建的场景用的, 会顺手关连接, 用在
-// 这里会把刚建好、完全健康的连接也关掉。
-func (d *directPeer) unregisterSession(email string, sess *directSession, route ...directSessionRoute) {
-	d.mu.Lock()
-	key := sessionKey(email, route...)
-	if d.sessions[key] == sess {
-		delete(d.sessions, key)
-	}
-	d.mu.Unlock()
-}
-
-// dropSession 仅在当前记录仍是这条失效连接时删除, 避免把别的 goroutine 刚建好的新连接误删。
-func (d *directPeer) dropSession(email string, stale *directSession, route ...directSessionRoute) {
-	d.mu.Lock()
-	key := sessionKey(email, route...)
-	if d.sessions[key] == stale {
-		delete(d.sessions, key)
-	}
-	d.mu.Unlock()
-	if stale != nil && stale.conn != nil {
-		_ = stale.conn.CloseWithError(0, "rebuilding")
 	}
 }

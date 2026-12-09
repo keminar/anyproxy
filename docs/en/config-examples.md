@@ -362,6 +362,10 @@ websocket:
     forward:
       - tag: rdp                # reuse the same whitelist: unmapped tags are all rejected
         target: 192.168.1.10:3389
+    receive:
+      allow:
+        - email: office@example.com
+          uuid: "<initiator UUID>"
 ```
 
 ```yaml

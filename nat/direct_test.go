@@ -58,6 +58,22 @@ func newAcceptPeer(t *testing.T, forward map[string]string) *directPeer {
 	return d
 }
 
+// issueTestProofToken models an authenticated broker handoff without WS/network signalling.
+func issueTestProofToken(target *directPeer, token, tag, sourceEmail string) {
+	carrier := target.client()
+	if carrier == nil {
+		carrier = &Client{Email: "c@example.com"}
+		target.setClient(carrier)
+	}
+	target.tokens.putEntry(token, directTokenEntry{tag: tag, email: sourceEmail, client: carrier})
+}
+
+func issueTestDataToken(target, source *directPeer, token, tag string) {
+	source.cfg.Email, source.cfg.UUID = "a@example.com", testUUIDA
+	target.cfg.Receive.Allow = []conf.AllowedSender{{Email: source.cfg.Email, UUID: source.cfg.UUID}}
+	issueTestProofToken(target, token, tag, source.cfg.Email)
+}
+
 func newDialPeer(t *testing.T) *directPeer {
 	t.Helper()
 	d := newDirectPeer("test-a", conf.WsClient{}, nil)
@@ -145,17 +161,20 @@ func TestDirectEndToEnd(t *testing.T) {
 
 	// 模拟服务端把请求转交给 C: C 记下这个一次性凭证(回环上不需要真打洞)。
 	const token = "test-token-1"
-	c.tokens.put(token, port)
+	issueTestDataToken(c, a, token, port)
 
 	tr, err := a.ensureTransport()
 	if err != nil {
 		t.Fatalf("ensure transport: %v", err)
 	}
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect peer: %v", err)
 	}
-	stream, err := a.openHeadedStream(sess, directStreamData, token, port)
+	if err := a.authenticateSession(sess, token, port); err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+	stream, err := a.openDataStream(sess, port)
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
@@ -189,21 +208,13 @@ func TestDirectRejectsUnknownToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ensure transport: %v", err)
 	}
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect peer: %v", err)
 	}
-	stream, err := a.openHeadedStream(sess, directStreamData, "never-issued", port)
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	defer stream.Close()
-
-	// C 认不出凭证时会直接关掉这条流, 读侧应拿到 EOF/错误而不是目标的回声。
-	stream.SetReadDeadline(time.Now().Add(5 * time.Second))
-	buf := make([]byte, 8)
-	if n, err := stream.Read(buf); err == nil && n > 0 {
-		t.Fatalf("stream with an unknown token should not carry data, got %q", buf[:n])
+	a.cfg.UUID = testUUIDA
+	if err := a.authenticateSession(sess, "never-issued", port); err == nil || sess.authenticated.Load() {
+		t.Fatalf("a connection with an unknown token was authenticated: %v", err)
 	}
 }
 
@@ -215,26 +226,22 @@ func TestDirectRejectsUnmappedPort(t *testing.T) {
 
 	const unmapped = "3389"
 	const token = "test-token-2"
-	c.tokens.put(token, unmapped) // 凭证有效, 但端口没映射
+	issueTestDataToken(c, a, token, unmapped) // 凭证有效, 但端口没映射
 
 	tr, err := a.ensureTransport()
 	if err != nil {
 		t.Fatalf("ensure transport: %v", err)
 	}
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect peer: %v", err)
 	}
-	stream, err := a.openHeadedStream(sess, directStreamData, token, unmapped)
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
+	if err := a.authenticateSession(sess, token, unmapped); err != nil {
+		t.Fatalf("authenticate: %v", err)
 	}
-	defer stream.Close()
-
-	stream.SetReadDeadline(time.Now().Add(5 * time.Second))
-	buf := make([]byte, 8)
-	if n, err := stream.Read(buf); err == nil && n > 0 {
-		t.Fatalf("unmapped port should be rejected, got %q", buf[:n])
+	_, err = a.openDataStream(sess, unmapped)
+	if rejected, ok := err.(*directRejectedError); !ok || !strings.Contains(rejected.reason, "no forward target") {
+		t.Fatalf("unmapped tag was not rejected by the forward allowlist: %v", err)
 	}
 }
 
@@ -249,16 +256,16 @@ func TestDirectRejectReportsReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ensure transport: %v", err)
 	}
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect peer: %v", err)
 	}
 	const token = "test-token-reason"
-	c.tokens.put(token, "echo")
-	if err := a.authenticateSession(sess, token, "echo", false, c.fingerprint); err != nil {
+	issueTestDataToken(c, a, token, "echo")
+	if err := a.authenticateSession(sess, token, "echo"); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
-	if !sess.streamReady.Load() {
+	if !sess.authenticated.Load() {
 		t.Fatal("new peer did not advertise data stream ready ACK support")
 	}
 
@@ -266,7 +273,7 @@ func TestDirectRejectReportsReason(t *testing.T) {
 		tag  string
 		want string
 	}{
-		{"unmapped-tag", "no forward target"}, // 连接已认证, 数据流不必再带 token/tag 白名单外的 tag
+		{"unmapped-tag", "authorized tag"}, // 连接已认证, 数据流不必再带 token/tag 白名单外的 tag
 		{"echo", "dial"},                      // tag 映射了, 但目标拨不通
 	}
 	for _, tc := range cases {
@@ -287,7 +294,7 @@ func TestDirectRejectReportsReason(t *testing.T) {
 // TestDirectRejectDoesNotRebuildSession 回归: C 明确拒绝一条数据流(tag 没有 forward 映射)
 // 不该被 A 当成 session 坏了去重建——重建要重新走一遍信令, 而这里 A 根本没有信令连接
 // (websocket not connected), 一旦误判就会把这个错误当成真正的失败原因, 还白白丢弃了一条
-// 完好的 session。参见 nat/direct_accept.go 的 rejectDataStream 与
+// 完好的 session。参见 nat/direct_accept.go 的 rejectDirectFlow 与
 // nat/direct_entry.go 的 directRejectedError/openStream。
 func TestDirectRejectDoesNotRebuildSession(t *testing.T) {
 	c := newAcceptPeer(t, map[string]string{"2222": "127.0.0.1:1"}) // 没有 "ubnt"
@@ -295,17 +302,17 @@ func TestDirectRejectDoesNotRebuildSession(t *testing.T) {
 
 	const token = "test-token-no-rebuild"
 	const tag = "ubnt"
-	c.tokens.put(token, tag)
+	issueTestDataToken(c, a, token, tag)
 
 	tr, err := a.ensureTransport()
 	if err != nil {
 		t.Fatalf("ensure transport: %v", err)
 	}
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect peer: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, tag, false, c.fingerprint); err != nil {
+	if err := a.authenticateSession(sess, token, tag); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
 
@@ -325,8 +332,7 @@ func TestDirectRejectDoesNotRebuildSession(t *testing.T) {
 	}
 }
 
-// TestDirectRejectsWrongFingerprint 指纹对不上必须拨号失败: 指纹固定是这条链路唯一的
-// 身份校验(自签证书过不了 CA 校验, 我们靠经鉴权的 websocket 下发指纹)。
+// TestDirectRejectsWrongFingerprint 指纹对不上必须拨号失败: 指纹固定供 A 验证 C(自签证书过不了 CA 校验, 我们靠经鉴权的 websocket 下发指纹)。
 func TestDirectRejectsWrongFingerprint(t *testing.T) {
 	c := newAcceptPeer(t, map[string]string{"2222": "127.0.0.1:1"})
 	a := newDialPeer(t)
@@ -336,7 +342,7 @@ func TestDirectRejectsWrongFingerprint(t *testing.T) {
 		t.Fatalf("ensure transport: %v", err)
 	}
 	wrong := strings.Repeat("00", 32)
-	_, err = a.connectPeer(tr, "c@example.com", peerEndpoint(c), wrong)
+	_, err = a.dialQUIC(tr, "c@example.com", peerEndpoint(c), wrong)
 	if err == nil {
 		t.Fatal("dial with a wrong fingerprint should fail")
 	}
@@ -361,12 +367,12 @@ func TestDirectParallelStreams(t *testing.T) {
 	}
 	// 一条连接, 认证一次。
 	const token = "test-token-parallel"
-	c.tokens.put(token, port)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestDataToken(c, a, token, port)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect peer: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, port, false, c.fingerprint); err != nil {
+	if err := a.authenticateSession(sess, token, port); err != nil {
 		t.Fatalf("authenticate session: %v", err)
 	}
 
@@ -378,7 +384,7 @@ func TestDirectParallelStreams(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			stream, err := a.openHeadedStream(sess, directStreamData, "", port)
+			stream, err := a.openDataStream(sess, port)
 			if err != nil {
 				errs <- fmt.Errorf("stream %d: open: %w", i, err)
 				return
@@ -479,13 +485,13 @@ func TestDirectUDPRoundTrip(t *testing.T) {
 		t.Fatalf("ensure transport: %v", err)
 	}
 	const token = "test-token-udp"
-	c.tokens.put(token, port)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestDataToken(c, a, token, port)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect peer: %v", err)
 	}
 	// datagram 在连接认证之前会被丢弃, 所以必须先认证。
-	if err := a.authenticateSession(sess, token, port, false, c.fingerprint); err != nil {
+	if err := a.authenticateSession(sess, token, port); err != nil {
 		t.Fatalf("authenticate session: %v", err)
 	}
 	go a.receiveDatagrams(sess)
@@ -559,12 +565,12 @@ func TestDirectUDPStats(t *testing.T) {
 		t.Fatalf("ensure transport: %v", err)
 	}
 	const token = "test-token-udp-stats"
-	c.tokens.put(token, port)
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	issueTestDataToken(c, a, token, port)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect peer: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, port, false, c.fingerprint); err != nil {
+	if err := a.authenticateSession(sess, token, port); err != nil {
 		t.Fatalf("authenticate session: %v", err)
 	}
 	go a.receiveDatagrams(sess)
@@ -851,16 +857,19 @@ func TestDirectAcceptLifecycle(t *testing.T) {
 
 	a := newDialPeer(t)
 	const token = "test-token-lifecycle"
-	c.tokens.put(token, port)
+	issueTestDataToken(c, a, token, port)
 	tr, err := a.ensureTransport()
 	if err != nil {
 		t.Fatalf("ensure transport: %v", err)
 	}
-	sess, err := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+	sess, err := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 	if err != nil {
 		t.Fatalf("connect to the restarted listener: %v", err)
 	}
-	stream, err := a.openHeadedStream(sess, directStreamData, token, port)
+	if err := a.authenticateSession(sess, token, port); err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+	stream, err := a.openDataStream(sess, port)
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
@@ -919,7 +928,7 @@ func TestDirectIdleKeepsQuietUDPAlive(t *testing.T) {
 // TestDirectTokenIsOneShot 凭证取走即失效, 重放无效。
 func TestDirectTokenIsOneShot(t *testing.T) {
 	s := newDirectTokenStore()
-	s.put("tok", "2222")
+	s.putEntry("tok", directTokenEntry{tag: "2222"})
 
 	e, ok := s.take("tok")
 	if !ok || e.tag != "2222" {

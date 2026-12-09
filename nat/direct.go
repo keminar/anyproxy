@@ -63,8 +63,9 @@ const (
 	directTokenTTL = 30 * time.Second
 	// directStreamHeadMax 流首部最大长度, 防止对端用超长首部撑爆内存。
 	directStreamHeadMax = 4 * 1024
-	// directALPN QUIC 的应用层协议标识, 两侧必须一致。
-	directALPN = "anyproxy-direct"
+	// Only offer the end-to-end proof protocol. Never negotiate the legacy
+	// "anyproxy-direct" ALPN, even if the broker successfully delivered an offer.
+	directALPN = "anyproxy-direct-proof-v1"
 	// directMaxStreams 同一对端的并发会话数上限(每条入口连接占一条 stream)。
 	// 256 对 SSH/RDP 这类用法足够, 又不会让单条连接的流控缓冲占太多内存。
 	directMaxStreams = 256
@@ -111,6 +112,8 @@ type directPeer struct {
 	tag     string
 	cfg     conf.WsClient
 	forward map[string]string // C 侧: tag->内网目标, 与 websocket 转发路径共用同一张白名单
+
+	liveReceive func(*Client) conf.ClientReceive
 
 	curClient atomic.Value // *Client, 当前活跃的 websocket 连接; 断线期间可能为陈旧值
 
@@ -162,6 +165,7 @@ type directPeer struct {
 	// A 侧(direct[] 入口)
 	mu       sync.Mutex
 	offers   map[uint]chan DirectOffer // 按请求ID等待服务端回 offer
+	retired  map[*directSession]struct{} // retired connections still carrying established streams
 	sessions map[string]*directSession // listen + email + forward.tag + via -> 复用的 QUIC 连接
 	reqInc   uint32                    // 请求ID采番, 与数据面的 ID 空间无关(仅用于匹配 offer)
 
@@ -270,12 +274,9 @@ func (d *directPeer) localUDPPort() uint16 {
 // 各自开独立的 stream —— QUIC 的 stream 之间互不阻塞, 不会像单条 TCP 复用那样队头阻塞。
 // UDP 入口则共用这条连接的 datagram 通道, 按端口分发回包。
 type directSession struct {
-	conn *quic.Conn
-	addr string
-	// streamReady 表示对端支持数据流 ready ACK。复用一条 QUIC 连接时，ACK 能证明流首部
-	// 真正穿过当前路径并且 C 已成功连上落地目标；只在本地 OpenStream 成功并不能证明
-	// 中继 VPS 重启后那条旧路径还活着。
-	streamReady atomic.Bool
+	conn          *quic.Conn
+	addr          string
+	authenticated atomic.Bool // set after UUID proof and mandatory readiness ACK
 
 	// stats 这条连接的 QUIC 收发统计(丢包/RTT/拥塞窗口), 仅拨号侧有, 用来判断
 	// "传得慢"是链路丢包还是我们自己的问题, 见 nat/direct_stats.go。
@@ -411,7 +412,15 @@ func (d *directPeer) setClient(c *Client) {
 	d.curClient.Store(c)
 }
 
-// client 取当前 websocket 连接; 断线期间返回的可能是已失效的连接, 发送会失败, 由调用方处理。
+// receiveFor reads the current published policy when attached to a live config.
+func (d *directPeer) receiveFor(c *Client) conf.ClientReceive {
+	if d.liveReceive != nil {
+		return d.liveReceive(c)
+	}
+	return d.cfg.Receive
+}
+
+// client returns the current WS carrier, which may be closed during reconnect.
 func (d *directPeer) client() *Client {
 	c, _ := d.curClient.Load().(*Client)
 	return c
@@ -419,7 +428,10 @@ func (d *directPeer) client() *Client {
 
 // send 经 websocket 发一条直连信令。
 func (d *directPeer) send(method string, id uint, payload interface{}) error {
-	c := d.client()
+	return sendDirect(d.client(), method, id, payload)
+}
+
+func sendDirect(c *Client, method string, id uint, payload interface{}) error {
 	if c == nil {
 		return errors.New("websocket not connected")
 	}
@@ -441,9 +453,12 @@ func handleDirectClient(c *Client, msg *Message) bool {
 		log.Printf("nat direct: got %s but direct is not enabled on this connection", msg.Method)
 		return true
 	}
+	if c != d.client() {
+		return true
+	}
 	switch msg.Method {
 	case METHOD_DIRECT_PUNCH:
-		d.onPunch(msg)
+		d.onPunch(c, msg)
 	case METHOD_DIRECT_PUNCHING:
 		d.onPunching(msg)
 	case METHOD_DIRECT_OFFER:
@@ -467,24 +482,13 @@ type directTokenEntry struct {
 	tag     string
 	expires time.Time
 
-	// relay 为 true 表示这条连接是经 VPS 盲转发来的: VPS 不可信, 光有 token 不够, 进数据面
-	// 前还要在 e2e QUIC 流里做一次 uuid 挑战-应答(见 direct_relay_auth.go)。email 是 B 认证
-	// 过的发起方 A 的 email, C 据此去 receive.allow 查该用哪个 uuid 验(不采信 A 自报)。
-	relay bool
-	email string
+	// The source email comes from the authenticated broker handoff, not the QUIC peer.
+	email  string
+	client *Client // target's WS carrier that delivered the handoff
 }
 
 func newDirectTokenStore() *directTokenStore {
 	return &directTokenStore{tokens: make(map[string]directTokenEntry)}
-}
-
-func (s *directTokenStore) put(token string, tag string) {
-	s.putEntry(token, directTokenEntry{tag: tag})
-}
-
-// putRelay 登记一条中继连接的凭证: 除 tag 外还记下"需 uuid 挑战-应答"及发起方 email。
-func (s *directTokenStore) putRelay(token string, tag string, email string) {
-	s.putEntry(token, directTokenEntry{tag: tag, relay: true, email: email})
 }
 
 func (s *directTokenStore) putEntry(token string, e directTokenEntry) {

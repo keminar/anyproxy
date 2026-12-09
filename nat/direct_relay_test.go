@@ -560,7 +560,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	vps.registerRelayLeg(token, cEmail, []directCandidate{{Addr: peerEndpoint(c), Source: candSrcReflectV6}})
 
 	// C 登记中继凭证(模拟 B 经 relay d_punch 交给它的: 标 relay + 发起方 email)。
-	c.tokens.putRelay(token, port, aEmail)
+	issueTestProofToken(c, token, port, aEmail)
 
 	// forwardLoop 只往已学到的地址转发: 复现生产环境里 C 收到 relay d_punch 后会做的
 	// punchOnly, 让 VPS 先学到 C 的真实地址, A 的 QUIC Initial 到达时才有地方可转。
@@ -568,16 +568,16 @@ func TestRelayEndToEnd(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	// A 拨号到中继端点 E, TLS 期望 C 的指纹; QUIC 经 VPS 盲转发在 A<->C 端到端完成。
-	sess, err := a.connectPeer(tr, cEmail, eAddr, c.fingerprint)
+	sess, err := a.dialQUIC(tr, cEmail, eAddr, c.fingerprint)
 	if err != nil {
 		t.Fatalf("A dial relay endpoint %s: %v", eAddr, err)
 	}
 	// 首条流: 出示 token + 应答 uuid 挑战(relay=true)。
-	if err := a.authenticateSession(sess, token, port, true, c.fingerprint); err != nil {
+	if err := a.authenticateSession(sess, token, port); err != nil {
 		t.Fatalf("relay authenticate: %v", err)
 	}
 	// 数据流: 连接已认证, 不再带 token。打到 C 的 forward[port] 目标。
-	if !sess.streamReady.Load() {
+	if !sess.authenticated.Load() {
 		t.Fatal("new peer did not advertise data stream ready ACK support")
 	}
 	stream, err := a.openDataStream(sess, port)
@@ -641,17 +641,17 @@ func TestRelayAuthRejectsWrongUUID(t *testing.T) {
 	}
 	vps.registerRelayLeg(token, aEmail, []directCandidate{{Addr: peerEndpoint(a), Source: candSrcReflectV6}})
 	vps.registerRelayLeg(token, cEmail, []directCandidate{{Addr: peerEndpoint(c), Source: candSrcReflectV6}})
-	c.tokens.putRelay(token, port, aEmail)
+	issueTestProofToken(c, token, port, aEmail)
 
 	// forwardLoop 只往已学到的地址转发, 先让 C 探一下路(见 TestRelayEndToEnd 的同一处注释)。
 	c.punchOnly(token, []directCandidate{{Addr: rb.endpoints[0], Source: candSrcReflectV6}})
 	time.Sleep(200 * time.Millisecond)
 
-	sess, err := a.connectPeer(tr, cEmail, rb.endpoints[0], c.fingerprint)
+	sess, err := a.dialQUIC(tr, cEmail, rb.endpoints[0], c.fingerprint)
 	if err != nil {
 		t.Fatalf("A dial relay endpoint: %v", err)
 	}
-	if err := a.authenticateSession(sess, token, port, true, c.fingerprint); err == nil {
+	if err := a.authenticateSession(sess, token, port); err == nil {
 		t.Fatal("relay auth must fail when A's uuid is not in C's receive.allow")
 	}
 }

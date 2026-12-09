@@ -17,11 +17,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/keminar/anyproxy/utils/conf"
-	"github.com/keminar/anyproxy/utils/tools"
-
 	"github.com/gorilla/websocket"
 	"github.com/keminar/anyproxy/config"
+	"github.com/keminar/anyproxy/utils/conf"
+	"github.com/keminar/anyproxy/utils/tools"
 )
 
 // wsClientConn 订阅方单条 server 连接的私有状态。一个进程可同时订阅多台 server,
@@ -55,6 +54,30 @@ func (w *wsClientConn) liveAuthCfg() conf.WsClient {
 	live := list[w.liveIndex]
 	cfg.User, cfg.Pass, cfg.Host, cfg.Email, cfg.Subscribe = live.User, live.Pass, live.Host, live.Email, live.Subscribe
 	return cfg
+}
+
+// livePeerReceive takes a target-side policy snapshot for a new flow.
+// A removed or ambiguous profile fails closed, not back to the startup allow list.
+func (w *wsClientConn) livePeerReceive(c *Client) conf.ClientReceive {
+	router := conf.RouterConfig()
+	if router == nil || c == nil {
+		return conf.ClientReceive{}
+	}
+	var found *conf.ClientReceive
+	for _, cfg := range router.Websocket.ClientList() {
+		connect := strings.TrimPrefix(tools.FillPort(cfg.Connect), "ws://")
+		if cfg.Email != c.Email || connect != w.cfg.Connect || cfg.Host != c.peerHost {
+			continue
+		}
+		if found != nil {
+			return conf.ClientReceive{}
+		}
+		found = &cfg.Receive
+	}
+	if found == nil {
+		return conf.ClientReceive{}
+	}
+	return *found
 }
 
 // logf 带 [tag] 前缀打日志, 多条 server 连接并发时便于按前缀区分。
@@ -124,6 +147,7 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
 			w.logf("warning: both direct.accept and direct.relay are enabled; this machine will BOTH accept direct connections to its own forward targets AND blindly relay others' traffic to third parties (open-relay-like). Enable only direct.relay for a dedicated relay VPS, or only direct.accept for a normal target host, unless you intentionally want both roles")
 		}
 		w.direct = newDirectPeer(w.tag, cfg, w.forward)
+		w.direct.liveReceive = w.livePeerReceive
 		w.direct.startEntries(cfg.Direct.Rules)
 		go w.direct.reapSessions()
 		if cfg.Direct.Accept {
@@ -242,7 +266,7 @@ func (w *wsClientConn) connect(interrupt chan os.Signal) {
 	}
 	w.logf("websocket auth and subscribe ok")
 
-	client := &Client{hub: w.hub, conn: c, send: make(chan *Message, SEND_CHAN_LEN), bridge: w.bridge, forward: w.relayForward, tag: w.tag, receive: w.cfg.Receive, uuid: w.cfg.UUID}
+	client := &Client{hub: w.hub, conn: c, send: make(chan *Message, SEND_CHAN_LEN), bridge: w.bridge, forward: w.relayForward, tag: w.tag, receive: w.cfg.Receive, uuid: w.cfg.UUID, Email: live.Email, peerHost: live.Host, liveReceive: w.livePeerReceive}
 	client.hub.Register(client)
 	defer client.hub.Unregister(client)
 	if w.direct != nil {

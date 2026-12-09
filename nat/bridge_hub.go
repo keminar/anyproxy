@@ -88,7 +88,8 @@ func (h *BridgeHub) run() {
 			}
 		Exit:
 			for bridge := range h.bridges {
-				if bridge.reqID != message.ID || bridge.typ != message.Type {
+				if bridge.reqID != message.ID || bridge.typ != message.Type ||
+					(message.bridgeOwner != nil && bridge.client != message.bridgeOwner) {
 					continue
 				}
 				if message.Method == METHOD_CLOSE {

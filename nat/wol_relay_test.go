@@ -2,11 +2,13 @@ package nat
 
 import (
 	"bytes"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/keminar/anyproxy/utils/conf"
 )
@@ -117,5 +119,44 @@ func TestFileRelayPerSenderDirOverride(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(sharedDir); len(entries) != 0 {
 		t.Fatalf("the shared receive.dir should stay empty, found %d entries", len(entries))
+	}
+}
+
+func TestStandaloneFileAndWolRelayUseCurrentReceivePolicy(t *testing.T) {
+	h := newTestBrokerHub(t)
+	c := newTestBrokerClient(t, h, "c@example.com")
+	const broker = "localhost:3002"
+	c.receive = conf.ClientReceive{Dir: t.TempDir(), Allow: []conf.AllowedSender{{
+		Email: "a@example.com", UUID: testUUIDA, Wol: true,
+	}}}
+	w := &wsClientConn{cfg: conf.WsClient{Connect: broker}}
+	c.liveReceive = w.livePeerReceive
+	previous := conf.RouterConfig()
+	t.Cleanup(func() { conf.SetRouterConfig(previous) })
+	conf.SetRouterConfig(&conf.Router{Websocket: conf.Websocket{Client: conf.WsClient{
+		Connect: "ws://" + broker, Email: c.Email, Receive: conf.ClientReceive{Dir: c.receive.Dir},
+	}}}) // The current profile exists, but the sender was removed.
+	if cfg := c.liveReceive(c); cfg.Dir != c.receive.Dir {
+		t.Fatalf("current profile did not resolve: %+v", cfg)
+	}
+	for i, op := range []string{"", fileRelayOpPull, fileRelayOpWol} {
+		body, err := json.Marshal(FileRelayOpen{FromEmail: "a@example.com", Op: op})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			onFileRelayOpen(c, &Message{ID: uint(i + 1), Body: body})
+		}()
+		ready := decodeDirectMsg[FileRelayReady](t, recvDirectMsg(t, c.send, METHOD_FILE_RELAY_READY))
+		if !strings.Contains(ready.Err, "receive.allow") {
+			t.Fatalf("op %q did not deny the revoked sender: %+v", op, ready)
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("denied relay open did not finish")
+		}
 	}
 }
