@@ -2,8 +2,10 @@ package nat
 
 import (
 	"fmt"
+	"log"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // entryIPAllowlist is compiled once per listener rule and shared by TCP and UDP.
@@ -42,4 +44,44 @@ func (list entryIPAllowlist) allows(src netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+const (
+	entryIPDeniedLogWindow = 10 * time.Second
+	entryIPDeniedLogLimit  = 64
+)
+
+// Each listener loop owns its logger. Deduplicate retries and cap the number of
+// logged sources per window so even UDP with changing source IPs cannot flood it.
+type entryIPDeniedLog struct {
+	until time.Time
+	seen  map[netip.Addr]struct{}
+}
+
+func (l *entryIPDeniedLog) allow(src netip.Addr, now time.Time) bool {
+	if !now.Before(l.until) {
+		clear(l.seen)
+		l.until = now.Add(entryIPDeniedLogWindow)
+	}
+	if _, ok := l.seen[src]; ok || len(l.seen) >= entryIPDeniedLogLimit {
+		return false
+	}
+	if l.seen == nil {
+		l.seen = make(map[netip.Addr]struct{})
+	}
+	l.seen[src] = struct{}{}
+	return true
+}
+
+func (l *entryIPDeniedLog) denied(protocol, listen, tag string, src netip.Addr) {
+	// Match allows() normalization so the IP can be copied into allowIP.
+	src = src.WithZone("").Unmap()
+	if !l.allow(src, time.Now()) {
+		return
+	}
+	ip := "unknown"
+	if src.IsValid() {
+		ip = src.String()
+	}
+	log.Printf("nat direct entry denied: protocol=%s listen=%q tag=%q source_ip=%s reason=source IP not in outbound allowIP", protocol, listen, tag, ip)
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -88,6 +89,7 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist) 
 	} else {
 		d.logf("direct entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
 	}
+	var deniedLog entryIPDeniedLog
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -96,9 +98,13 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist) 
 			continue
 		}
 		if len(allowIP) > 0 {
-			src, ok := conn.RemoteAddr().(*net.TCPAddr)
-			if !ok || !allowIP.allows(src.AddrPort().Addr()) {
+			var src netip.Addr
+			if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+				src = addr.AddrPort().Addr()
+			}
+			if !allowIP.allows(src) {
 				_ = conn.Close()
+				deniedLog.denied("tcp", r.Listen, r.Forward.Tag, src)
 				continue
 			}
 		}

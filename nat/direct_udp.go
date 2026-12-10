@@ -324,13 +324,16 @@ func (e *directUDPEntry) run() {
 // 现成的连接, 不必把 websocket 信令也搭起来。
 func (e *directUDPEntry) pump(getSession func() (*directSession, error)) {
 	buf := make([]byte, directUDPBuf)
+	var deniedLog entryIPDeniedLog
 	for {
 		n, from, err := e.conn.ReadFromUDP(buf)
 		if err != nil {
 			e.peer.logf("direct udp entry %s read: %v", e.rule.Listen, err)
 			return
 		}
-		if !e.allowIP.allows(from.AddrPort().Addr()) {
+		src := from.AddrPort().Addr()
+		if !e.allowIP.allows(src) {
+			deniedLog.denied("udp", e.rule.Listen, e.rule.Forward.Tag, src)
 			continue
 		}
 		sessionID := e.sessionFor(from)

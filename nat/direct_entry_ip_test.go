@@ -44,6 +44,29 @@ func TestEntryIPAllowlist(t *testing.T) {
 	}
 }
 
+func TestEntryIPDeniedLogLimit(t *testing.T) {
+	var limiter entryIPDeniedLog
+	now := time.Unix(1, 0)
+	first := netip.MustParseAddr("192.0.2.1")
+	if !limiter.allow(first, now) || limiter.allow(first, now) {
+		t.Fatal("the first rejection should be logged, but not retries from the same IP")
+	}
+	for i := 2; i <= entryIPDeniedLogLimit; i++ {
+		src := netip.AddrFrom4([4]byte{192, 0, 2, byte(i)})
+		if !limiter.allow(src, now) {
+			t.Fatalf("new source %v should be logged before the limit", src)
+		}
+	}
+	extra := netip.MustParseAddr("2001:db8::1")
+	if limiter.allow(extra, now) {
+		t.Fatal("logs must be capped even when the source keeps changing")
+	}
+	next := now.Add(entryIPDeniedLogWindow)
+	if !limiter.allow(extra, next) || !limiter.allow(first, next) {
+		t.Fatal("sources should be logged again in the next window")
+	}
+}
+
 func TestDirectUDPEntryAllowIP(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
