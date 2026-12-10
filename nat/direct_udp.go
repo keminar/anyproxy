@@ -269,9 +269,10 @@ func (dc *directConn) logUDPTraffic(ctx context.Context) {
 // directUDPEntry A 侧一条 UDP 入口监听的状态。用户的每个源地址算一个会话, 用一个
 // sessionID 在 QUIC datagram 里区分。
 type directUDPEntry struct {
-	peer *directPeer
-	rule conf.ClientDirect
-	conn *net.UDPConn
+	peer    *directPeer
+	rule    conf.ClientDirect
+	conn    *net.UDPConn
+	allowIP entryIPAllowlist
 
 	// 累计流量 + 瞬时速率。TCP 那条路每条连接关闭时会打 up/down 汇总, UDP 没有
 	// "关闭"事件, 只能累计后按周期汇报 —— 排查"RDP 到底有没有走 UDP 通道、走多快"
@@ -286,7 +287,7 @@ type directUDPEntry struct {
 }
 
 // listenUDPEntry 起 UDP 入口。与 TCP 入口一样, 只在进程启动时起一次。
-func (d *directPeer) listenUDPEntry(r conf.ClientDirect) {
+func (d *directPeer) listenUDPEntry(r conf.ClientDirect, allowIP entryIPAllowlist) {
 	addr, err := net.ResolveUDPAddr("udp", r.Addr())
 	if err != nil {
 		d.logf("direct udp entry %s: resolve failed: %v", r.Listen, err)
@@ -305,6 +306,7 @@ func (d *directPeer) listenUDPEntry(r conf.ClientDirect) {
 		peer:     d,
 		rule:     r,
 		conn:     conn,
+		allowIP:  allowIP,
 		byAddr:   make(map[string]uint32),
 		byID:     make(map[uint32]*net.UDPAddr),
 		lastSeen: make(map[uint32]time.Time),
@@ -327,6 +329,9 @@ func (e *directUDPEntry) pump(getSession func() (*directSession, error)) {
 		if err != nil {
 			e.peer.logf("direct udp entry %s read: %v", e.rule.Listen, err)
 			return
+		}
+		if !e.allowIP.allows(from.AddrPort().Addr()) {
+			continue
 		}
 		sessionID := e.sessionFor(from)
 		sess, err := getSession()

@@ -228,6 +228,9 @@ type ClientDirect struct {
 	Listen  string              `yaml:"listen"`  //本机入口监听地址, 可带协议前缀, 如 ":13389"、"both://:13389"
 	Forward DirectForwardTarget `yaml:"forward"` //连去哪个订阅方、用它的哪条 forward 规则(见 DirectForwardTarget)
 
+	// AllowIP 限制访问本机入口的 TCP/UDP 源 IP，支持 IPv4、IPv6 和 CIDR；空列表不限制。
+	AllowIP []string `yaml:"allowIP,omitempty"`
+
 	// Via is empty for direct QUIC. The exact value "relay" selects the broker's
 	// WebSocket TCP relay without fallback. Other values identify a public VPS
 	// with direct.relay enabled for blind UDP forwarding of end-to-end QUIC/TLS.

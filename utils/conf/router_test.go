@@ -3,6 +3,7 @@ package conf
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v2"
@@ -296,11 +297,14 @@ client:
   direct:
     rules:
       - listen: "both://:13389"
-        email: c@example.com
-        port: 3389
+        allowIP: ["127.0.0.1", "::1", "192.168.1.0/24"]
+        forward:
+          email: c@example.com
+          tag: rdp
       - listen: udp://:13390
-        email: c@example.com
-        port: 3390
+        forward:
+          email: c@example.com
+          tag: rdp
 `
 	var w struct {
 		Client WsClient `yaml:"client"`
@@ -310,6 +314,12 @@ client:
 	}
 	if len(w.Client.Direct.Rules) != 2 {
 		t.Fatalf("got %d direct rules, want 2", len(w.Client.Direct.Rules))
+	}
+	if got := strings.Join(w.Client.Direct.Rules[0].AllowIP, ","); got != "127.0.0.1,::1,192.168.1.0/24" {
+		t.Errorf("allowIP: got %q", got)
+	}
+	if got := w.Client.Direct.Rules[1].AllowIP; len(got) != 0 {
+		t.Errorf("omitted allowIP: got %v, want empty", got)
 	}
 	if got := w.Client.Direct.Rules[0].Protocol(); got != "both" {
 		t.Errorf("quoted both://: Protocol() = %q, want \"both\"", got)

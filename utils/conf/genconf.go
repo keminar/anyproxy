@@ -441,6 +441,7 @@ func genWebsocketClient() string {
       # listen 可加协议前缀 tcp://(默认, 可不写) / udp:// / both://, both 适合 RDP(TCP 3389 + UDP 3389)
       rules:
       #  - listen: "both://:13389"
+      #    allowIP: ["127.0.0.1", "::1", "192.168.1.0/24"] # 可选: 限制访问此监听的 TCP/UDP 源 IP，支持 IPv4/IPv6/CIDR；不填或 [] 不限制
       #    forward:
       #      email: someone@example.com
       #      tag: rdp         # 选对方 forward[] 里哪条规则, 不是内网目标端口; 对方没配这个 tag 就拒绝(白名单), 别人不能靠瞎填 tag 探到对方的其它转发目标

@@ -29,11 +29,16 @@ func (d *directPeer) startEntries(rules []conf.ClientDirect) {
 			d.logf("skip direct rule %s: %v", r.Listen, err)
 			continue
 		}
+		allowIP, err := parseEntryIPAllowlist(r.AllowIP)
+		if err != nil {
+			d.logf("skip direct rule %s: %v", r.Listen, err)
+			continue
+		}
 		if r.WantTCP() {
-			go d.listenEntry(r)
+			go d.listenEntry(r, allowIP)
 		}
 		if r.WantUDP() {
-			go d.listenUDPEntry(r)
+			go d.listenUDPEntry(r, allowIP)
 		}
 	}
 }
@@ -68,7 +73,7 @@ func bindRetry(try func() error) error {
 	return err
 }
 
-func (d *directPeer) listenEntry(r conf.ClientDirect) {
+func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist) {
 	var ln net.Listener
 	err := bindRetry(func() (err error) {
 		ln, err = net.Listen("tcp", r.Addr())
@@ -89,6 +94,13 @@ func (d *directPeer) listenEntry(r conf.ClientDirect) {
 			d.logf("direct entry accept %s: %v", r.Listen, err)
 			time.Sleep(100 * time.Millisecond)
 			continue
+		}
+		if len(allowIP) > 0 {
+			src, ok := conn.RemoteAddr().(*net.TCPAddr)
+			if !ok || !allowIP.allows(src.AddrPort().Addr()) {
+				_ = conn.Close()
+				continue
+			}
 		}
 		go d.handleEntry(conn, r)
 	}
