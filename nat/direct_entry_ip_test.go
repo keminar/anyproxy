@@ -67,6 +67,26 @@ func TestEntryIPDeniedLogLimit(t *testing.T) {
 	}
 }
 
+func TestDirectUDPSessionReportsNewVisitor(t *testing.T) {
+	entry := &directUDPEntry{
+		byAddr:   make(map[string]uint32),
+		byID:     make(map[uint32]*net.UDPAddr),
+		lastSeen: make(map[uint32]time.Time),
+	}
+	first := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 10001}
+	second := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 10001}
+	id, created := entry.sessionFor(first)
+	if !created {
+		t.Fatal("first packet from a visitor must create a session")
+	}
+	if got, created := entry.sessionFor(first); created || got != id {
+		t.Fatalf("repeat packet: session=%d created=%t, want session=%d reused", got, created, id)
+	}
+	if got, created := entry.sessionFor(second); !created || got == id {
+		t.Fatalf("second visitor: session=%d created=%t, want a distinct session", got, created)
+	}
+}
+
 func TestDirectUDPEntryAllowIP(t *testing.T) {
 	for _, tt := range []struct {
 		name    string

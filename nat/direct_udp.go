@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -331,12 +332,16 @@ func (e *directUDPEntry) pump(getSession func() (*directSession, error)) {
 			e.peer.logf("direct udp entry %s read: %v", e.rule.Listen, err)
 			return
 		}
-		src := from.AddrPort().Addr()
-		if !e.allowIP.allows(src) {
-			deniedLog.denied("udp", e.rule.Listen, e.rule.Forward.Tag, src)
+		source := from.AddrPort()
+		if !e.allowIP.allows(source.Addr()) {
+			deniedLog.denied("udp", e.rule.Listen, e.rule.Forward.Tag, source.Addr())
 			continue
 		}
-		sessionID := e.sessionFor(from)
+		sessionID, created := e.sessionFor(from)
+		if created {
+			log.Printf("nat direct entry accept: protocol=udp listen=%q tag=%q source_ip=%s source_port=%d",
+				e.rule.Listen, e.rule.Forward.Tag, source.Addr().WithZone("").Unmap(), source.Port())
+		}
 		sess, err := getSession()
 		if err != nil {
 			e.peer.logf("direct udp entry %s: %v", e.rule.Listen, err)
@@ -352,15 +357,15 @@ func (e *directUDPEntry) pump(getSession func() (*directSession, error)) {
 	}
 }
 
-// sessionFor 给用户源地址分配(或复用)一个 sessionID。
-func (e *directUDPEntry) sessionFor(from *net.UDPAddr) uint32 {
+// sessionFor 给用户源地址分配(或复用)一个 sessionID，并报告是否新建会话。
+func (e *directUDPEntry) sessionFor(from *net.UDPAddr) (uint32, bool) {
 	key := from.String()
 	now := time.Now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if id, ok := e.byAddr[key]; ok {
 		e.lastSeen[id] = now
-		return id
+		return id, false
 	}
 	// 顺带回收空闲会话, 免得表随源地址无限增长。
 	for id, seen := range e.lastSeen {
@@ -377,7 +382,7 @@ func (e *directUDPEntry) sessionFor(from *net.UDPAddr) uint32 {
 	e.byAddr[key] = id
 	e.byID[id] = from
 	e.lastSeen[id] = now
-	return id
+	return id, true
 }
 
 // stats 返回累计流量, 供周期汇报。
