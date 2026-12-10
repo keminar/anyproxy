@@ -189,7 +189,7 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 		log.Printf("nat direct: bad request from email %s: %v", c.Email, err)
 		return
 	}
-	signal := newDirectSignalAttempt(c.Email, req)
+	signal := newDirectSignalAttempt(c, req)
 	handedOff := false
 	defer func() {
 		if !handedOff {

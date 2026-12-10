@@ -13,10 +13,18 @@ import (
 type DirectSignallingEvent struct {
 	Transport       string // empty for existing QUIC signalling, "websocket" for broker TCP
 	FromEmail       string
+	FromUser        string
+	FromIP          string // signalling ingress, not a data-plane endpoint
+	FromProxy       bool   // FromIP was supplied by a trusted ingress proxy
 	ToEmail         string
 	Result          string // ready, failed or timeout
 	TargetResponded bool
 	At              time.Time
+}
+
+func directSignallingSource(source *Client, to string) DirectSignallingEvent {
+	return DirectSignallingEvent{FromEmail: source.Email, FromUser: source.User,
+		FromIP: source.RemoteIP, FromProxy: source.remoteIPViaProxy, ToEmail: to}
 }
 
 // DirectSignalling is an optional nonblocking callback, set before starting the server.
@@ -26,14 +34,15 @@ type directSignalAttempt struct {
 	once     sync.Once
 	timer    *time.Timer
 	callback func(DirectSignallingEvent)
-	from, to string
+	source   DirectSignallingEvent
 }
 
-func newDirectSignalAttempt(from string, req DirectRequest) *directSignalAttempt {
-	if req.Tag == directFileTag || req.Email == "" || req.Email == from {
+func newDirectSignalAttempt(source *Client, req DirectRequest) *directSignalAttempt {
+	if req.Tag == directFileTag || req.Email == "" || req.Email == source.Email {
 		return nil
 	}
-	a := &directSignalAttempt{callback: DirectSignalling, from: from, to: req.Email}
+	// Snapshot the requesting connection; a reconnect can replace its email in the hub.
+	a := &directSignalAttempt{callback: DirectSignalling, source: directSignallingSource(source, req.Email)}
 	ttl := directPendingTTL
 	if req.Via != "" {
 		ttl *= 2 // relay endpoint registration followed by the target's reply
@@ -51,7 +60,8 @@ func (a *directSignalAttempt) finish(result string, targetResponded bool) {
 
 func (a *directSignalAttempt) publish(result string, targetResponded bool) {
 	a.once.Do(func() {
-		event := DirectSignallingEvent{FromEmail: a.from, ToEmail: a.to, Result: result, TargetResponded: targetResponded, At: time.Now()}
+		event := a.source
+		event.Result, event.TargetResponded, event.At = result, targetResponded, time.Now()
 		if a.callback != nil {
 			a.callback(event)
 		}

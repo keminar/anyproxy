@@ -119,7 +119,10 @@ func TestPeerTCPBrokerDirectionAndOwnership(t *testing.T) {
 	}
 	t.Cleanup(func() { DirectSignalling = previous })
 	add := func(email string) *Client {
-		c := &Client{hub: h, Email: email, send: make(chan *Message, 8)}
+		c := &Client{hub: h, Email: email, User: email, RemoteIP: "198.51.100.20", send: make(chan *Message, 8)}
+		if email == "a@example.com" {
+			c.RemoteIP, c.remoteIPViaProxy = "198.51.100.10", true
+		}
 		h.Register(c)
 		t.Cleanup(func() { h.Unregister(c) })
 		return c
@@ -173,7 +176,8 @@ func TestPeerTCPBrokerDirectionAndOwnership(t *testing.T) {
 	nextPeerTCPFrame(t, a, peerTCPReady, sourceID)
 	select {
 	case e := <-events:
-		if e.Transport != "websocket" || e.Result != "ready" || !e.TargetResponded || e.FromEmail != a.Email || e.ToEmail != c.Email {
+		if e.Transport != "websocket" || e.Result != "ready" || !e.TargetResponded || e.FromEmail != a.Email || e.ToEmail != c.Email ||
+			e.FromUser != a.User || e.FromIP != a.RemoteIP || !e.FromProxy {
 			t.Fatalf("unexpected setup audit event: %+v", e)
 		}
 	default:

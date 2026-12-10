@@ -7,6 +7,8 @@ func TestDirectSignallingWaitsForAuthenticatedTarget(t *testing.T) {
 	a := newTestBrokerClient(t, h, "a@example.com")
 	b := newTestBrokerClient(t, h, "b@example.com")
 	other := newTestBrokerClient(t, h, "other@example.com")
+	a.User, a.RemoteIP, a.remoteIPViaProxy = "sourceAccount", "198.51.100.10", true
+	b.User, b.RemoteIP = "targetAccount", "198.51.100.20"
 	broker := &directBroker{pending: map[uint]*directPending{}}
 	events := make(chan DirectSignallingEvent, 4)
 	previous := DirectSignalling
@@ -37,7 +39,8 @@ func TestDirectSignallingWaitsForAuthenticatedTarget(t *testing.T) {
 	}
 	select {
 	case e := <-events:
-		if e.FromEmail != a.Email || e.ToEmail != b.Email || e.Result != "ready" || !e.TargetResponded {
+		if e.FromEmail != a.Email || e.ToEmail != b.Email || e.Result != "ready" || !e.TargetResponded ||
+			e.FromUser != a.User || e.FromIP != a.RemoteIP || !e.FromProxy {
 			t.Fatalf("unexpected event: %+v", e)
 		}
 	default:

@@ -281,7 +281,7 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
 		}
 	}
 	conn.SetReadDeadline(time.Time{})
-	client := &Client{hub: hub, bridge: bridge, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP, traceForwardWrites: true}
+	client := &Client{hub: hub, bridge: bridge, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP, remoteIPViaProxy: fromProxy, traceForwardWrites: true}
 	if lookup != nil && admit != nil {
 		admit(r.Context(), user.User, user.Email, publicKey, clientIP, fromProxy, func(data any) {
 			client.AuthData = data

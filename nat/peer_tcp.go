@@ -190,7 +190,7 @@ func (b *peerTCPBroker) open(source *Client, m *Message) {
 	target := source.hub.GetClientByEmail(email)
 	if target == nil || !allowPeerSession(source, target, nil) {
 		sendPeerTCPAbort(source, m.ID, "peer unavailable or request denied")
-		publishPeerTCP(source.Email, email, "failed", false)
+		publishPeerTCP(source, email, "failed", false)
 		return
 	}
 
@@ -201,7 +201,7 @@ func (b *peerTCPBroker) open(source *Client, m *Message) {
 	}
 	if target.isClosed() || b.counts[source] >= peerTCPLimit || b.counts[target] >= peerTCPLimit || b.nextID == ^uint(0) {
 		sendPeerTCPAbort(source, m.ID, "peer unavailable or relay limit reached")
-		publishPeerTCP(source.Email, email, "failed", false)
+		publishPeerTCP(source, email, "failed", false)
 		return
 	}
 	if b.routes == nil {
@@ -218,7 +218,7 @@ func (b *peerTCPBroker) open(source *Client, m *Message) {
 	open.Tag, open.Body = m.Tag, []byte(source.Email)
 	if !target.enqueuePeerTCP(open, 0) {
 		sendPeerTCPAbort(source, m.ID, "peer unavailable or busy")
-		publishPeerTCP(source.Email, email, "failed", false)
+		publishPeerTCP(source, email, "failed", false)
 		return
 	}
 	for _, k := range []peerTCPKey{r.source, r.target} {
@@ -293,7 +293,7 @@ func (b *peerTCPBroker) control(key peerTCPKey, method string) {
 	}
 	r.ready = true
 	r.timer.Stop()
-	publishPeerTCP(r.source.client.Email, r.target.client.Email, "ready", true)
+	publishPeerTCP(r.source.client, r.target.client.Email, "ready", true)
 }
 
 func (b *peerTCPBroker) forward(key peerTCPKey, m *Message) {
@@ -355,7 +355,7 @@ func (b *peerTCPBroker) abortLocked(r *peerTCPRoute, except peerTCPKey, reason, 
 		}
 	}
 	if !r.ready {
-		publishPeerTCP(r.source.client.Email, r.target.client.Email, result, responded)
+		publishPeerTCP(r.source.client, r.target.client.Email, result, responded)
 	}
 }
 
@@ -369,11 +369,11 @@ func (b *peerTCPBroker) clientGone(c *Client) {
 	}
 }
 
-func publishPeerTCP(from, to, result string, responded bool) {
-	e := DirectSignallingEvent{Transport: "websocket", FromEmail: from, ToEmail: to,
-		Result: result, TargetResponded: responded, At: time.Now()}
+func publishPeerTCP(source *Client, to, result string, responded bool) {
+	e := directSignallingSource(source, to)
+	e.Transport, e.Result, e.TargetResponded, e.At = "websocket", result, responded, time.Now()
 	if hook := DirectSignalling; hook != nil {
 		hook(e)
 	}
-	log.Printf("nat websocket tcp signalling: from=%q to=%q result=%s target_responded=%t", from, to, result, responded)
+	log.Printf("nat websocket tcp signalling: from=%q to=%q result=%s target_responded=%t", e.FromEmail, to, result, responded)
 }

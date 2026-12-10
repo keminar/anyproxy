@@ -47,7 +47,8 @@ type Client struct {
 	AuthData any
 
 	// RemoteIP 由服务端在握手时解析；只有可信代理提供的客户端 IP 才会被采纳。
-	RemoteIP string
+	RemoteIP         string
+	remoteIPViaProxy bool
 
 	// 订阅特征
 	Subscribe []SubscribeMessage
