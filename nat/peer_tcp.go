@@ -375,5 +375,5 @@ func publishPeerTCP(source *Client, to, result string, responded bool) {
 	if hook := DirectSignalling; hook != nil {
 		hook(e)
 	}
-	log.Printf("nat websocket tcp signalling: from=%q to=%q result=%s target_responded=%t", e.FromEmail, to, result, responded)
+	log.Printf("nat websocket tcp signalling: result=%s target_responded=%t", result, responded)
 }

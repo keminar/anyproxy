@@ -3,6 +3,7 @@ package nat
 import (
 	"fmt"
 	"log"
+	"net"
 	"net/netip"
 	"strings"
 	"time"
@@ -73,15 +74,15 @@ func (l *entryIPDeniedLog) allow(src netip.Addr, now time.Time) bool {
 	return true
 }
 
-func (l *entryIPDeniedLog) denied(protocol, listen, tag string, src netip.Addr) {
-	// Match allows() normalization so the IP can be copied into allowIP.
-	src = src.WithZone("").Unmap()
-	if !l.allow(src, time.Now()) {
-		return
+func (l *entryIPDeniedLog) denied(protocol string, src netip.Addr) {
+	if l.allow(src.WithZone("").Unmap(), time.Now()) {
+		log.Printf("nat direct entry denied: protocol=%s reason=source IP not in outbound allowIP", protocol)
 	}
-	ip := "unknown"
-	if src.IsValid() {
-		ip = src.String()
+}
+
+// Check the actual bound IP, including wildcard binds and resolved hostnames.
+func (list entryIPAllowlist) warnIfOpen(protocol string, ip net.IP) {
+	if len(list) == 0 && !ip.IsLoopback() {
+		log.Printf("warning: non-loopback %s direct listener has no source restriction; configure direct.rules[].allowIP or bind to loopback", protocol)
 	}
-	log.Printf("nat direct entry denied: protocol=%s listen=%q tag=%q source_ip=%s reason=source IP not in outbound allowIP", protocol, listen, tag, ip)
 }

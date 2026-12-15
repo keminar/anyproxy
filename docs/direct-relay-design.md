@@ -68,7 +68,7 @@ websocket:
                                        # 中继腿不看这个开关: 两腿都是居民、都先打, VPS 只在收到
                                        # 该腿 nudge 后才发, 不存在"谁先打"的歧义(见 §6)
       rules:
-        - listen: "both://:13389"     # mstsc 连这里
+        - listen: "both://127.0.0.1:13389"     # mstsc 连这里
           forward:
             email: home@example.com  # 最终目标 C
             tag: rdp                 # 用 C 的 forward[] 里哪条规则(按 tag 匹配)

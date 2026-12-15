@@ -1,5 +1,7 @@
 # websocket intranet penetration
 
+**Log privacy:** `-debug` can expose peer accounts and network addresses. Restrict access and redact logs before sharing. Protect UUID files and `receive.allow` as credentials. Rotate credentials previously exposed through logs and update authorized peers.
+
 anyproxy ships a websocket long-connection based intranet penetration: the **intranet side actively dials back to the public side**, after which the public side sends traffic to the intranet over websocket. It fits scenarios where the intranet sits behind NAT with no public IP (remotely accessing a home/office machine, exposing intranet services).
 
 The code lives in the [nat/](../nat/) package; configuration is under the `websocket` section of `router.yaml` ([utils/conf/router.go](../utils/conf/router.go)).
@@ -174,7 +176,7 @@ websocket:
     email: office
     direct:
       rules:
-        - listen: "both://:13389"    # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp:///both://
+        - listen: "both://127.0.0.1:13389"    # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp:///both://
           forward:
             email: home              # connect directly to the subscriber with this email
             tag: rdp                 # which rule in the other side's forward[] (whitelist index), not the intranet target port; rejected if the other side didn't configure this tag
@@ -259,7 +261,7 @@ websocket:
     direct:
       encrypt: true   # pure toggle, no uuid/receive.allow needed; applies to rules[] and -send/-recv simultaneously; both ends must match
       rules:
-        - listen: "both://:13389"
+        - listen: "both://127.0.0.1:13389"
           forward:
             email: home
             tag: rdp
@@ -343,7 +345,7 @@ websocket:
     direct:
       punchFirst: true
       rules:
-        - listen: "both://:13389"     # mstsc connects here
+        - listen: "both://127.0.0.1:13389"     # mstsc connects here
           forward:
             email: home                # final target C
             tag: rdp
@@ -402,7 +404,7 @@ To give read but not write, use `readonly: true` — `dir` becomes out-only, oth
 
 The `email` in `allow` is only a note/lookup aid — marking whose machine this `uuid` belongs to; the server (B) never verifies it, and anyone with a valid account password can fill someone else's address in their own `client.email` (`email` is "for locating users, not for authentication" by design, see "Configuration fields"). The real credential is `uuid`: the peer must carry a `websocket.client.uuid` identical to the one configured here to pass verification (challenge-response proof on the QUIC path, decryption capability on the relay path, see below).
 
-The sender's `websocket.client.uuid` cannot be configured manually (there is no such field in the config file): a random value is auto-generated at startup, persisted to a **hidden file** with the same directory and name as the config file (`router.yaml` → `.router.uuid`, `office.yaml` → `.office.uuid`; on Windows it also gets the hidden attribute. After generation it is printed in the startup log for easy copying), and does not change on restart. It is state maintained by the program itself rather than configuration, so it is not placed prominently alongside `router.yaml` — when copying the config, don't take it along by hand, because two machines sharing one uuid means one identity. An old-version `router.uuid` (without the dot) is auto-renamed to `.router.uuid` on next startup, with the uuid value unchanged, so the peer's `receive.allow` needs no change. Copy this value once from the sender's startup log and fill it into the receiver's `allow[].uuid` here.
+The sender's `websocket.client.uuid` cannot be configured manually (there is no such field in the config file): a random value is auto-generated at startup, persisted to a **hidden file** with the same directory and name as the config file (`router.yaml` → `.router.uuid`, `office.yaml` → `.office.uuid`; on Windows it also gets the hidden attribute. The value is never logged; protect the state file as a credential), and does not change on restart. It is state maintained by the program itself rather than configuration, so it is not placed prominently alongside `router.yaml` — when copying the config, don't take it along by hand, because two machines sharing one uuid means one identity. An old-version `router.uuid` (without the dot) is auto-renamed to `.router.uuid` on next startup, with the uuid value unchanged, so the peer's `receive.allow` needs no change. Copy this value once securely from the sender's UUID state file and fill it into the receiver's `allow[].uuid` here.
 
 Identity is divided by **config file**, not by physical machine: multiple `client` blocks under the same config file (`websocket.clients[]`) share one uuid; but pointing `-c` at different config files (even in the same directory) generates independent uuids that are not shared — this is consistent with the premise that "one config file is itself one independent setting that can be copied elsewhere on its own", without guessing whether two configs describe the same physical machine.
 
@@ -677,7 +679,7 @@ Each account is **password or key, choose one** (if both are configured, key is 
 | `pass` | authentication password, **must match the server**; participates in token computation, missing it causes auth failure. Choose one with `key`. The server requires it to be at least 18 chars with both English letters and digits, but this strength check is only done on the server — the local machine doesn't judge, and a weak password is still used to initiate connection, so a new-version subscriber can still connect to an un-upgraded old server |
 | `key` | authentication private key (generated by `anyproxy -genkey`), choose one with `pass`, uses key if both configured; the corresponding public key is configured in the server's `users[].key` |
 | `email` | this subscriber's identity, used for server/peer location (HTTP path assistance, TCP path matches `server.forward.email` by it, file transfer `-to`/`receive.allow` look up by it). Non-empty, itself not part of authentication nor a security boundary |
-| `uuid` | the identity credential of this config, used for end-to-end peer authentication and not sent to B. **Cannot be configured in the config file**: auto-generated at startup and persisted to a hidden file with the same directory and name as the config file (`router.yaml` → `.router.uuid`), unchanged on restart; `-c` pointing at different config files gives independent ones, not shared. Printed in the startup log after generation, copy to the peer and fill into its `receive.allow[].uuid`. See "File transfer" |
+| `uuid` | the identity credential of this config, used for end-to-end peer authentication and not sent to B. **Cannot be configured in the config file**: auto-generated at startup and persisted to a hidden file with the same directory and name as the config file (`router.yaml` → `.router.uuid`), unchanged on restart; `-c` pointing at different config files gives independent ones, not shared. Read the state file locally, transfer securely to the peer and fill into its `receive.allow[].uuid`. See "File transfer" |
 | `subscribe` | array of HTTP header subscription rules, each `{key, val}`; used by Path A |
 | `forward` | array of bare TCP forward target rules (Path B), each `{tag, target}`, see below |
 | `direct.accept` | when `true`, starts a QUIC listener and advertises the endpoint to the server, allowing other subscribers to connect to itself directly (Path C, see below); listener starts on demand, releases on idle, occupies no port normally |
@@ -783,8 +785,8 @@ Each element is a complete independent `WsClient` (same struct as a single `webs
 
 | Field | Description |
 |------|-------------|
-| `listen` | local entry listening address, e.g. `:13389`; `:13389` binds `[::]` dual-stack, IPv4 clients also connect. May carry protocol prefix `tcp://`(default, optional)/`udp://`/`both://`, e.g. `both://:13389` — the two protocols take different carriers on QUIC (stream / datagram), see "TCP and UDP" below; `both://` is common for RDP |
-| `allowIP` | Optional source IP allowlist for TCP/UDP traffic to this `listen`, e.g. `["127.0.0.1", "::1", "192.168.1.0/24"]`. Accepts IPv4, IPv6 and CIDR. Omit it or use `[]` for no restriction. An invalid entry skips the listener rule and logs an error. This does not replace receiver authorization |
+| `listen` | local entry listening address, e.g. `:13389`; `:13389` binds `[::]` dual-stack, IPv4 clients also connect. May carry protocol prefix `tcp://`(default, optional)/`udp://`/`both://`, e.g. `both://127.0.0.1:13389` — the two protocols take different carriers on QUIC (stream / datagram), see "TCP and UDP" below; `both://` is common for RDP |
+| `allowIP` | Optional source IP allowlist for TCP/UDP traffic to this `listen`, e.g. `["127.0.0.1", "::1", "192.168.1.0/24"]`. Accepts IPv4, IPv6 and CIDR. Omit it or use `[]` for no restriction. Non-loopback listeners without this list emit a warning. An invalid entry skips the listener rule and logs an error. This does not replace receiver authorization |
 | `forward.email` | connect directly to the subscriber with this email (i.e. C, must match another subscriber under this `server` connection) |
 | `forward.tag` | tells C which rule in its own `client.forward[]` to use, matched by `tag`; **not** the intranet target port to dial, nor the `listen` port above — it was never a port number at all, just a string selector (this field used to be called `forwardPort`, typed `uint16`, easily mistaken for a port; it has since been renamed to `tag`, typed `string`). Deliberately designed as a whitelist index: without it, A could make C forward to any intranet target C has configured just by `email`; with it, C only accepts tags listed in its own `forward`, and unlisted ones are rejected |
 | `via` | optional. Fill a public VPS's email (that VPS needs `direct.relay` on), then blindly forward to `email` (final target C) through it, rather than direct; empty = direct. Fits A, C both behind restricted CGNAT unable to punch to each other but each able to reach the VPS, see "Blind forwarding relay via VPS" |
@@ -851,7 +853,7 @@ Bottom line: **file transfer (`-send`/`-recv`) is end-to-end encrypted regardles
 - **Direct punch failure has no relay fallback**: A's entry connection is closed directly, log prints `nat direct entry ... failed: no path to <email>: <where each candidate stuck>`. This is by design, not a bug — direct and relay are two independent paths with no fallback for each other; to go through relay configure `server.forward`, don't expect `direct` failure to auto-roll-back.
 - **`-send` punch failure is the same: non-zero exit code, not a single byte transferred**: common cause is both behind strict NAT/CGNAT, all candidates (reflector v4/v6, port mapping, manually configured `direct.lanAddrs`) plus the QUIC dial-racing fallback after all punching died all failing — the terminal prints `send: direct connect to <email> failed, nothing was sent: ...`, with each candidate's failure reason.
 - **The receiving end didn't configure `receive.dir`**: the sender receives `peer does not accept files (websocket.client.receive.dir is not set)` and exits non-zero; this is not punch failure but an explicit peer rejection, check C's config not the network.
-- **`receive.allow` email is right but `uuid` was copied wrong**: QUIC rejects the UUID proof; relay, since uuid is directly the encryption key, a mismatch fails at the decryption stage (the error won't say "uuid wrong", because at this step the relay path fundamentally can't distinguish "wrong key" from "data tampered", both must be uniformly rejected). Go to the sender's startup log to confirm what `websocket.client.uuid` actually is, and compare character by character with the receiver's `receive.allow[].uuid`.
+- **`receive.allow` email is right but `uuid` was copied wrong**: QUIC rejects the UUID proof; relay, since uuid is directly the encryption key, a mismatch fails at the decryption stage (the error won't say "uuid wrong", because at this step the relay path fundamentally can't distinguish "wrong key" from "data tampered", both must be uniformly rejected). Check the sender's UUID state file to confirm what `websocket.client.uuid` actually is, and compare character by character with the receiver's `receive.allow[].uuid`.
 - **`receive.allow` left empty**: the semantics now is "accept from no one", not the old "unrestricted" — with uuid missing there's no way to do identity comparison, nor derive a relay key, so there's no "unrestricted" option anymore; the peer must be explicitly configured.
 
 ## Examples

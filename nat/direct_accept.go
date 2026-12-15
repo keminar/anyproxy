@@ -145,7 +145,7 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 	}
 	// 打洞包加密准备: 密钥从 token 派生(见 deriveDirectSessionKeys), 不依赖 uuid/receive.allow。
 	if errMsg := d.prepareDirectCrypto(p.Token, p.Encrypt, false); errMsg != "" {
-		d.logf("punch from email %s: %s", p.Email, errMsg)
+		d.debugf("punch from email %s: %s", p.Email, errMsg)
 		reply(DirectReady{Err: errMsg})
 		return
 	}
@@ -195,7 +195,7 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 		// 先朝 E 打出第一个包, 包确实发出去了才发 nudge(回调保证顺序, 不是靠调度赌)。
 		d.punchOnlyThen(p.Token, peerCands, func() {
 			if err := d.sendRelayNudge(p.Token); err != nil {
-				d.logf("relay: send nudge for token %s failed: %v", shortToken(p.Token), err)
+				d.debugf("relay: send nudge for token %s failed: %v", shortToken(p.Token), err)
 			}
 		})
 	case p.PunchFirst:
@@ -203,7 +203,7 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 	default:
 		d.punchOnly(p.Token, peerCands)
 	}
-	d.logf("my candidates %v, punching toward %v for tag %q, encrypt=%v, peerPunchFirst=%v, relay=%v", myCands, peerCands, p.Tag, p.Encrypt, p.PunchFirst, p.Relay)
+	d.debugf("my candidates %v, punching toward %v for tag %q, encrypt=%v, peerPunchFirst=%v, relay=%v", myCands, peerCands, p.Tag, p.Encrypt, p.PunchFirst, p.Relay)
 	reply(DirectReady{Candidates: myCands, Endpoint: firstAddr(myCands), Fingerprint: d.fingerprint})
 }
 
@@ -283,10 +283,10 @@ func (d *directPeer) sendRelayNudge(token string) error {
 		for _, gap := range directRelayNudgeGaps {
 			time.Sleep(gap)
 			if e := nudge(); e != nil {
-				d.logf("relay: resend nudge for token %s failed: %v", shortToken(token), e)
+				d.debugf("relay: resend nudge for token %s failed: %v", shortToken(token), e)
 				return
 			}
-			d.logf("relay: resent nudge for token %s", shortToken(token))
+			d.debugf("relay: resent nudge for token %s", shortToken(token))
 		}
 	}()
 	return err
@@ -313,7 +313,7 @@ func (d *directPeer) serveConn(conn *quic.Conn) {
 		d.touchAccept()
 	}()
 	remote := conn.RemoteAddr()
-	d.logf("quic connection from %s", remote)
+	d.debugf("quic connection from %s", remote)
 	// The auth stream binds the peer identity. All connections recheck
 	// the target's local roster at each new application stream / UDP association.
 	dc := &directConn{peer: d, conn: conn}
@@ -323,7 +323,7 @@ func (d *directPeer) serveConn(conn *quic.Conn) {
 	for {
 		stream, err := conn.AcceptStream(context.Background())
 		if err != nil {
-			d.logf("quic connection %s closed: %v", remote, err)
+			d.debugf("quic connection %s closed: %v", remote, err)
 			return
 		}
 		go dc.serveStream(stream)
@@ -349,7 +349,7 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	_ = stream.SetReadDeadline(time.Now().Add(relayAuthWait))
 	head, err := readStreamHead(stream)
 	if err != nil {
-		d.logf("stream from %s: bad head: %v", remote, err)
+		d.debugf("stream from %s: bad head: %v", remote, err)
 		return
 	}
 	_ = stream.SetReadDeadline(time.Time{})
@@ -358,14 +358,14 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 		_ = stream.SetWriteDeadline(time.Now().Add(2 * relayAuthWait))
 	}
 	if err := dc.authorize(stream, head); err != nil {
-		d.logf("stream from %s: rejected (%v)", remote, err)
+		d.debugf("stream from %s: rejected (%v)", remote, err)
 		return
 	}
 	if head.Kind == directStreamAuth {
 		// 纯鉴权流: 只认证连接, 不落地。回认证及流就绪确认 —— 对端要等到
 		// 这个确认才敢发 datagram, 否则会被当作未认证丢掉。
 		if _, err := stream.Write([]byte{directAuthACK, directCapReadyACK}); err != nil {
-			d.logf("auth ack to %s failed: %v", remote, err)
+			d.debugf("auth ack to %s failed: %v", remote, err)
 		}
 		return
 	}
@@ -397,7 +397,7 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	target, ok := d.forward[head.Tag]
 	if !ok {
 		reason := fmt.Sprintf("no forward target for tag %q", head.Tag)
-		d.logf("stream from %s: %s, rejected", remote, reason)
+		d.debugf("stream from %s: %s, rejected", remote, reason)
 		rejectDirectFlow(stream, head, reason)
 		return
 	}
@@ -407,21 +407,21 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	targetConn, err := bypassDial("tcp", target, 5*time.Second)
 	if err != nil {
 		reason := fmt.Sprintf("dial %s failed: %v", target, err)
-		d.logf("stream from %s: %s", remote, reason)
+		d.debugf("stream from %s: %s", remote, reason)
 		rejectDirectFlow(stream, head, reason)
 		return
 	}
 	defer targetConn.Close()
 	if _, err := stream.Write([]byte{directAuthACK}); err != nil {
-		d.logf("data ready ack to %s failed: %v", remote, err)
+		d.debugf("data ready ack to %s failed: %v", remote, err)
 		return
 	}
-	log.Println(trace.ID(id), fmt.Sprintf("nat direct accept %s -> %s (tag %q)", remote, target, head.Tag))
+	log.Println(trace.ID(id), "nat direct accept")
 
 	up, down := directCopy(stream, targetConn)
 	dur := time.Since(start)
-	log.Println(trace.ID(id), fmt.Sprintf("nat direct accept closed %s up=%d(%s) down=%d(%s) dur=%s",
-		remote, up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
+	log.Println(trace.ID(id), fmt.Sprintf("nat direct accept closed up=%d(%s) down=%d(%s) dur=%s",
+		up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
 }
 
 // rejectDirectFlow reports a flow-local denial without closing sibling streams.

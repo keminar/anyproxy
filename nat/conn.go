@@ -177,7 +177,7 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
 	// 白名单非空时，可信代理必须提供真实客户端 IP，不能以代理地址代替。
 	clientIP, fromProxy := clientIPOf(r)
 	if !serverIPAllowedWithLoopback(clientIP, !fromProxy) {
-		log.Printf("serveWs deny ip %s, not in websocket.server.allowIP\n", clientIP)
+		log.Print("serveWs denied by websocket.server.allowIP")
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -227,22 +227,22 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
 	}
 	if !found || su.Disable {
 		if found {
-			log.Printf("serveWs client email %s ignore, user %s is disabled\n", user.Email, user.User)
+			log.Printf("[%s] serveWs account disabled", tag)
 		} else {
-			log.Printf("serveWs client email %s ignore, user is error\n", user.Email)
+			log.Printf("[%s] serveWs unknown account", tag)
 		}
 		conn.WriteMessage(websocket.TextMessage, []byte("user err"))
 		return
 	}
 	// 只收紧动态账号，避免修改旧 YAML 的空密码行为。
 	if lookup != nil && len(su.Keys) == 0 && su.Key == "" && su.Pass == "" {
-		log.Printf("[%s] serveWs client email %s ignore, dynamic user %s has no credentials\n", tag, user.Email, user.User)
+		log.Printf("[%s] serveWs missing dynamic credentials", tag)
 		conn.WriteMessage(websocket.TextMessage, []byte("auth err: no credentials configured"))
 		return
 	}
 	publicKey, err := authenticateClient(conn, user, su)
 	if err != nil {
-		log.Printf("serveWs client email %s ignore, %v\n", user.Email, err)
+		log.Printf("[%s] serveWs authentication failed", tag)
 		return
 	}
 	if err := conn.WriteMessage(websocket.TextMessage, []byte("ok")); err != nil {
@@ -257,7 +257,7 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
 	var tmpSub []SubscribeMessage
 	err = conn.ReadJSON(&tmpSub)
 	if err != nil {
-		log.Printf("serveWs client email %s ignore, %v\n", user.Email, err)
+		log.Printf("[%s] serveWs could not read subscriptions", tag)
 		return
 	}
 	var subscribe []SubscribeMessage
@@ -271,11 +271,11 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
 		// 而非静态 yaml 规则决定 —— 允许空订阅保持在线, 不必为了"有活干"而配
 		// forward/direct/receive。静态配置模式仍走原规则(emptySubscribeAllowed)。
 		if lookup != nil {
-			log.Printf("[%s] serveWs client email %s empty subscribe, allowed (dynamic auth)\n", tag, user.Email)
+			log.Printf("[%s] serveWs empty subscriptions allowed (dynamic auth)", tag)
 		} else if reason, ok := emptySubscribeAllowed(user); ok {
-			log.Printf("[%s] serveWs client email %s empty subscribe, allowed for %s\n", tag, user.Email, reason)
+			log.Printf("[%s] serveWs empty subscriptions allowed for %s", tag, reason)
 		} else {
-			log.Printf("[%s] serveWs client email %s ignore, subscribe is empty\n", tag, user.Email)
+			log.Printf("[%s] serveWs empty subscriptions rejected", tag)
 			conn.WriteMessage(websocket.TextMessage, []byte("subscribe empty err"))
 			return
 		}
@@ -304,7 +304,7 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
 		registered = true
 	}
 
-	log.Printf("[%s] serveWs client email %s user %s ip %q connected, subscribe %v, total client nums %d\n", tag, user.Email, user.User, clientIP, subscribe, hub.ClientCount())
+	log.Printf("[%s] serveWs connected subscriptions=%d clients=%d", tag, len(subscribe), hub.ClientCount())
 
 	go client.writePump()
 	go client.serverReadPump()

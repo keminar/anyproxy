@@ -157,7 +157,7 @@ func listenForward(r conf.ServerForward) {
 		log.Printf("nat forward listen %s err: %v", r.Listen, err)
 		return
 	}
-	log.Printf("nat forward listening on %s -> email %s", r.Listen, r.Email)
+	log.Printf("nat forward listening on %s", r.Listen)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -176,7 +176,7 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
 	// 会被扫描器不断连入并触发到内网目标的无谓转发。
 	peerIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	if !serverIPAllowed(peerIP) {
-		log.Printf("nat forward deny ip %s on %s, not in websocket.server.allowIP", peerIP, r.Listen)
+		log.Printf("nat forward denied by websocket.server.allowIP on %s", r.Listen)
 		conn.Close()
 		return
 	}
@@ -192,7 +192,7 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
 	}
 	c := st.hub.GetClientByEmail(r.Email)
 	if c == nil {
-		log.Printf("nat forward %s no subscriber for email %s, close", r.Listen, r.Email)
+		log.Printf("nat forward %s no subscriber, close", r.Listen)
 		conn.Close()
 		return
 	}
@@ -201,9 +201,8 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
 	// 服务端入口物理端口: 只用于日志和 net.Listen, 不再充当订阅方查表的键——
 	// 那件事现在由 r.Tag 承担, 与监听端口彻底解耦。
 	port := listenPort(r.Addr())
-	src := conn.RemoteAddr()
 	start := time.Now()
-	log.Println(trace.ID(id), fmt.Sprintf("nat forward accept %s -> email %s (entry port %d, tag %q)", src, r.Email, port, r.Tag))
+	log.Println(trace.ID(id), fmt.Sprintf("nat forward accept (entry port %d)", port))
 
 	b := st.bridge.Register(c, id, ConnTCP, conn)
 	defer b.Unregister()
@@ -231,10 +230,10 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
 				now := time.Now()
 				upRate, downRate := rate(up-prevUp, now.Sub(prevAt)), rate(down-prevDown, now.Sub(prevAt))
 				prevUp, prevDown, prevAt = up, down, now
-				log.Println(trace.ID(id), fmt.Sprintf("nat forward alive %s up=%d(%s) down=%d(%s) dur=%s idle=%s",
-					src, up, upRate, down, downRate, time.Since(start).Round(time.Second), idle.Round(time.Second)))
+				log.Println(trace.ID(id), fmt.Sprintf("nat forward alive up=%d(%s) down=%d(%s) dur=%s idle=%s",
+					up, upRate, down, downRate, time.Since(start).Round(time.Second), idle.Round(time.Second)))
 				if idle >= forwardIdleTimeout {
-					log.Println(trace.ID(id), fmt.Sprintf("nat forward zombie %s up=%d down=%d dur=%s idle=%s, closing", src, up, down, time.Since(start).Round(time.Second), idle.Round(time.Second)))
+					log.Println(trace.ID(id), fmt.Sprintf("nat forward zombie up=%d down=%d dur=%s idle=%s, closing", up, down, time.Since(start).Round(time.Second), idle.Round(time.Second)))
 					conn.Close()
 					return
 				}
@@ -277,8 +276,8 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
 	dur := time.Since(start)
 	// 这里的速率是整条连接从建到断的**平均值**, 跟存活心跳里的瞬时速率是两回事:
 	// 一次性汇总只有这一个值可算, 想看变化过程要看上面那几行 alive 心跳。
-	log.Println(trace.ID(id), fmt.Sprintf("nat forward closed %s up=%d(%s) down=%d(%s) dur=%s reason=%s",
-		src, up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second), reason))
+	log.Println(trace.ID(id), fmt.Sprintf("nat forward closed up=%d(%s) down=%d(%s) dur=%s reason=%s",
+		up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second), reason))
 }
 
 // forwardCloseReason 归纳裸TCP转发连接的关闭原因: CopyBuffer/WritePump 正常结束(含对端EOF)

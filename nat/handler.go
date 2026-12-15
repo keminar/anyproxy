@@ -94,7 +94,7 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
 	// ClientList 的注释)——这里必须再单独判一次, 否则数组里漏配 connect 的那一项
 	// 会真的拿一个空地址反复拨号重试, 而不是"这条不生效"。
 	if cfg.Connect == "" || cfg.User == "" || cfg.Email == "" {
-		log.Printf("ws client entry incomplete (connect=%q user=%q email=%q), donot connect\n", cfg.Connect, cfg.User, cfg.Email)
+		log.Print("ws client entry incomplete; check connect, user and email")
 		return
 	}
 	// 这条配置没有任何理由让常驻进程为它发起连接(见 conf.WsClient.
@@ -105,7 +105,7 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
 	// subscribe is empty"日志, 不如不发起。这条配置本身仍然完好, 可以被
 	// pickClientConfig 挑去跑 -send/-recv, 那条路径不经过这里, 不受影响。
 	if !cfg.WantsPersistentConnect() {
-		log.Printf("ws client entry email=%q has nothing for a persistent connection to do (no subscribe/forward/direct.rules/direct.accept/direct.relay/receive.dir set, or sendRecvOnly is set); skip connect\n", cfg.Email)
+		log.Print("ws client has no persistent connection work or sendRecvOnly is set; skip connect")
 		return
 	}
 	addrs := strings.Split(cfg.Connect, "://")

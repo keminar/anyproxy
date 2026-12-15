@@ -379,7 +379,7 @@ websocket:
     email: office@example.com
     direct:
       rules:
-        - listen: "both://:13389" # 本机入口，mstsc 连这里；协议前缀 tcp://(默认,可不写)/udp://both://，RDP 8+ 用 both://
+        - listen: "both://127.0.0.1:13389" # 本机入口，mstsc 连这里；协议前缀 tcp://(默认,可不写)/udp://both://，RDP 8+ 用 both://
           forward:
             email: home@example.com # 直连到这个 email 的订阅端
             tag: rdp                # 选对方 forward[] 里的哪条规则(白名单选号)，不是内网目标端口；对方没配这个 tag 就拒绝
@@ -393,7 +393,7 @@ websocket:
     direct:
       encrypt: true
       rules:
-        - listen: "both://:13389"
+        - listen: "both://127.0.0.1:13389"
           forward:
             email: home@example.com
             tag: rdp
@@ -415,10 +415,10 @@ websocket:
       dir: D:/incoming          # 收到的文件落这里，也是允许被取走的根目录；不配 dir 则收发都拒绝
       allow:                    # 一条一个 {email, uuid}; 留空=谁都不接受
         - email: office@example.com
-          uuid: 3fa85f64-5717-4562-b3fc-2c963f66afa6   # 从 A 的启动日志里抄, 见下
+          uuid: 3fa85f64-5717-4562-b3fc-2c963f66afa6   # 从 A 的 UUID 状态文件安全读取, 见下
 ```
 
-`email` 只是备注/查找用，真正的凭证是 `uuid`——这份配置的身份，不能在 A 的配置文件里手动配：A 第一次启动时会自动生成并打在日志里（同时持久化到配置文件同目录、同名的隐藏文件，比如 `office.yaml` 对应 `.office.uuid`，重启不变），把这个值抄过来填在这里（`receive.allow[].uuid` 是可以手动配的字段）即可。注意是"按配置文件"而不是"按机器"：同一台机器上用 `-c` 指向不同配置文件会各自生成独立的 uuid，不会共用。
+`email` 只是备注/查找用，真正的凭证是 `uuid`——这份配置的身份，不能在 A 的配置文件里手动配：A 第一次启动时会自动生成，不会输出到日志（同时持久化到配置文件同目录、同名的隐藏文件，比如 `office.yaml` 对应 `.office.uuid`，重启不变），把这个值抄过来填在这里（`receive.allow[].uuid` 是可以手动配的字段）即可。注意是"按配置文件"而不是"按机器"：同一台机器上用 `-c` 指向不同配置文件会各自生成独立的 uuid，不会共用。
 
 **`allow` 是双向的**：填在这里的人既能往 `dir` 发文件，也能取走 `dir` 下的东西。所以 `dir` 要指一个专门用来交换文件的目录，别随手指向什么重要位置。
 

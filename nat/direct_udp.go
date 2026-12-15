@@ -141,21 +141,21 @@ func (dc *directConn) receiveDatagrams() {
 		}
 		sessionID, payload, err := parseDatagram(msg)
 		if err != nil {
-			d.logf("datagram from %s: %v", remote, err)
+			d.debugf("datagram from %s: %v", remote, err)
 			continue
 		}
 		// datagram 不做逐包鉴权, 但连接必须先经首条 stream 认证过。
 		if !dc.authed.Load() {
-			d.logf("datagram from %s before the connection was authenticated, dropped", remote)
+			d.debugf("datagram from %s before the connection was authenticated, dropped", remote)
 			continue
 		}
 		target, err := dc.udpTarget(sessionID)
 		if err != nil {
-			d.logf("datagram from %s: %v", remote, err)
+			d.debugf("datagram from %s: %v", remote, err)
 			continue
 		}
 		if _, err := target.conn.Write(payload); err != nil {
-			d.logf("udp forward to target failed: %v", err)
+			d.debugf("udp forward to target failed: %v", err)
 			continue
 		}
 		dc.traffic.addUp(len(payload))
@@ -201,7 +201,7 @@ func (dc *directConn) udpTarget(sessionID uint32) (*directUDPTarget, error) {
 	}
 	t := &directUDPTarget{conn: conn}
 	dc.udpSessions[sessionID] = t
-	dc.peer.logf("udp session %d -> %s (tag %q)", sessionID, addr, dc.tag)
+	dc.peer.debugf("udp session %d -> %s (tag %q)", sessionID, addr, dc.tag)
 	go dc.pumpTargetReplies(sessionID, t)
 	return t, nil
 }
@@ -225,7 +225,7 @@ func (dc *directConn) pumpTargetReplies(sessionID uint32, t *directUDPTarget) {
 			return
 		}
 		if err := sendDatagram(dc.conn, sessionID, buf[:n]); err != nil {
-			dc.peer.logf("udp reply for session %d dropped: %v", sessionID, err)
+			dc.peer.debugf("udp reply for session %d dropped: %v", sessionID, err)
 			continue
 		}
 		dc.traffic.addDown(n)
@@ -259,7 +259,7 @@ func (dc *directConn) logUDPTraffic(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			dc.peer.logf("udp from %s: up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
+			dc.peer.debugf("udp from %s: up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
 				dc.conn.RemoteAddr(), snap.UpBytes, snap.UpPkts, snap.UpRate, snap.DownBytes, snap.DownPkts, snap.DownRate)
 		}
 	}
@@ -303,6 +303,7 @@ func (d *directPeer) listenUDPEntry(r conf.ClientDirect, allowIP entryIPAllowlis
 		d.logf("direct udp entry listen %s failed: %v", r.Listen, err)
 		return
 	}
+	allowIP.warnIfOpen("udp", conn.LocalAddr().(*net.UDPAddr).IP)
 	e := &directUDPEntry{
 		peer:     d,
 		rule:     r,
@@ -312,7 +313,7 @@ func (d *directPeer) listenUDPEntry(r conf.ClientDirect, allowIP entryIPAllowlis
 		byID:     make(map[uint32]*net.UDPAddr),
 		lastSeen: make(map[uint32]time.Time),
 	}
-	d.logf("direct udp entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
+	d.logf("direct udp entry listening on %s", r.Listen)
 	go e.run()
 }
 
@@ -334,23 +335,22 @@ func (e *directUDPEntry) pump(getSession func() (*directSession, error)) {
 		}
 		source := from.AddrPort()
 		if !e.allowIP.allows(source.Addr()) {
-			deniedLog.denied("udp", e.rule.Listen, e.rule.Forward.Tag, source.Addr())
+			deniedLog.denied("udp", source.Addr())
 			continue
 		}
 		sessionID, created := e.sessionFor(from)
 		if created {
-			log.Printf("nat direct entry accept: protocol=udp listen=%q tag=%q source_ip=%s source_port=%d",
-				e.rule.Listen, e.rule.Forward.Tag, source.Addr().WithZone("").Unmap(), source.Port())
+			log.Printf("nat direct entry accept: protocol=udp session=%d", sessionID)
 		}
 		sess, err := getSession()
 		if err != nil {
-			e.peer.logf("direct udp entry %s: %v", e.rule.Listen, err)
+			e.peer.debugf("direct udp entry %s: %v", e.rule.Listen, err)
 			continue
 		}
 		// UDP 没有"连接"可计数, 靠每个包刷新使用时间, 否则正在跑 UDP 的连接会被空闲回收误杀。
 		sess.touch()
 		if err := sendDatagram(sess.conn, sessionID, buf[:n]); err != nil {
-			e.peer.logf("direct udp entry %s: send failed: %v", e.rule.Listen, err)
+			e.peer.debugf("direct udp entry %s: send failed: %v", e.rule.Listen, err)
 			continue
 		}
 		e.traffic.addUp(n)
@@ -430,7 +430,7 @@ func (e *directUDPEntry) deliver(sessionID uint32, payload []byte) {
 		return // 会话已回收, 丢弃
 	}
 	if _, err := e.conn.WriteToUDP(payload, addr); err != nil {
-		e.peer.logf("direct udp entry %s: reply to %s failed: %v", e.rule.Listen, addr, err)
+		e.peer.debugf("direct udp entry %s: reply to %s failed: %v", e.rule.Listen, addr, err)
 		return
 	}
 	e.traffic.addDown(len(payload))

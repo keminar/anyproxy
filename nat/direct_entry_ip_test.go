@@ -2,8 +2,10 @@ package nat
 
 import (
 	"errors"
+	"log"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -130,5 +132,28 @@ func TestDirectUDPEntryAllowIP(t *testing.T) {
 				t.Fatalf("session lookups = %d, allocated = %d, want both %d", calls, len(entry.byAddr), tt.want)
 			}
 		})
+	}
+}
+
+func TestDirectEntryLogPrivacy(t *testing.T) {
+	var out syncBuffer
+	previous := log.Writer()
+	log.SetOutput(&out)
+	defer log.SetOutput(previous)
+
+	var open entryIPAllowlist
+	open.warnIfOpen("tcp", net.ParseIP("127.0.0.1"))
+	open.warnIfOpen("udp", net.IPv6loopback)
+	limited := entryIPAllowlist{netip.MustParsePrefix("192.0.2.0/24")}
+	limited.warnIfOpen("tcp", net.IPv4zero)
+	if strings.Contains(out.String(), "has no source restriction") {
+		t.Fatal("unexpected warning for restricted or loopback listener")
+	}
+	open.warnIfOpen("udp", net.IPv6unspecified)
+	var denied entryIPDeniedLog
+	denied.denied("udp", netip.MustParseAddr("192.0.2.31"))
+	text := out.String()
+	if !strings.Contains(text, "non-loopback udp") || !strings.Contains(text, "entry denied") || strings.Contains(text, "192.0.2.31") {
+		t.Fatal("expected a listener warning and a redacted denial")
 	}
 }

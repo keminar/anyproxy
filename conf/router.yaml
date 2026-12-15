@@ -268,7 +268,7 @@ websocket:
     email:
     # 这台机器的 UUID 供端到端身份验证使用，不发送给服务端。
     # 这项不可在此配置——启动时自动生成并持久化到配置文件同目录、同名的隐藏文件
-    # (这份配置若叫 router.yaml 就是 .router.uuid; 打在启动日志里), 重启不变; 同一份
+    # (这份配置若叫 router.yaml 就是 .router.uuid; 请从该文件安全读取，不写入日志), 重启不变; 同一份
     # 配置下多个 client 块(clients[])共用这一个; 用 -c 指到不同配置文件则各自独立,
     # 不共用
     # 订阅头部信息
@@ -290,7 +290,7 @@ websocket:
       # listen 可加协议前缀 tcp://(默认, 可不写) / udp:// / both://; both 适合 RDP
       # (主通道 TCP 3389 + Enhanced RDP 的 UDP 3389)
       rules:
-        # - listen: "both://:13389"
+        # - listen: "both://127.0.0.1:13389"
         #   allowIP: ["127.0.0.1", "::1", "192.168.1.0/24"] # 可选: 限制访问此监听的 TCP/UDP 源 IP，支持 IPv4/IPv6/CIDR；不填或 [] 不限制
         #   forward:
         #     email: someone@example.com

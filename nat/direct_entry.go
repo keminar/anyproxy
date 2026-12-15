@@ -84,10 +84,11 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist) 
 		d.logf("direct entry listen %s failed: %v", r.Listen, err)
 		return
 	}
+	allowIP.warnIfOpen("tcp", ln.Addr().(*net.TCPAddr).IP)
 	if r.UsesWebSocketRelay() {
-		d.logf("websocket TCP entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
+		d.logf("websocket TCP entry listening on %s", r.Listen)
 	} else {
-		d.logf("direct entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
+		d.logf("direct entry listening on %s", r.Listen)
 	}
 	var deniedLog entryIPDeniedLog
 	for {
@@ -104,7 +105,7 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist) 
 			}
 			if !allowIP.allows(src) {
 				_ = conn.Close()
-				deniedLog.denied("tcp", r.Listen, r.Forward.Tag, src)
+				deniedLog.denied("tcp", src)
 				continue
 			}
 		}
@@ -124,13 +125,12 @@ func (d *directPeer) handleEntry(conn net.Conn, r conf.ClientDirect) {
 	}
 	defer conn.Close()
 	id := uint(forwardInc.ID())
-	src := conn.RemoteAddr()
 	start := time.Now()
-	log.Println(trace.ID(id), fmt.Sprintf("nat direct entry accept %s -> email %s (tag %q)", src, r.Forward.Email, r.Forward.Tag))
+	log.Println(trace.ID(id), "nat direct entry accept")
 
 	sess, stream, err := d.openStream(r)
 	if err != nil {
-		log.Println(trace.ID(id), fmt.Sprintf("nat direct entry %s failed: %v", src, err))
+		log.Println(trace.ID(id), fmt.Sprintf("nat direct entry failed: %T", err))
 		return
 	}
 	defer stream.Close()
@@ -140,8 +140,8 @@ func (d *directPeer) handleEntry(conn net.Conn, r conf.ClientDirect) {
 
 	up, down := directCopy(conn, stream)
 	dur := time.Since(start)
-	log.Println(trace.ID(id), fmt.Sprintf("nat direct entry closed %s up=%d(%s) down=%d(%s) dur=%s",
-		src, up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
+	log.Println(trace.ID(id), fmt.Sprintf("nat direct entry closed up=%d(%s) down=%d(%s) dur=%s",
+		up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
 }
 
 // openStream 拿到一条承载数据的 QUIC stream, 并一并返回它所属的连接(调用方要
@@ -168,7 +168,7 @@ func (d *directPeer) openStream(r conf.ClientDirect) (*directSession, *quic.Stre
 	// Evict the stale path from reuse without closing established siblings.
 	// Retry once with a newly authenticated QUIC connection, never a different protocol.
 	d.retireSession(r.Forward.Email, sess, route)
-	d.logf("reusing quic session to %s failed (%v), rebuilding", r.Forward.Email, err)
+	d.debugf("reusing quic session to %s failed (%v), rebuilding", r.Forward.Email, err)
 	sess, err = d.ensureSession(r)
 	if err != nil {
 		return nil, nil, err
@@ -250,7 +250,7 @@ func (d *directPeer) ensureParallelSessions(r conf.ClientDirect, n int) ([]*dire
 		return nil, fmt.Errorf("all %d parallel connect attempt(s) to %s failed: %s", n, r.Forward.Email, strings.Join(errs, "; "))
 	}
 	if len(errs) > 0 {
-		d.logf("parallel connect to %s: %d/%d independent connection(s) established, %d failed (%s)",
+		d.debugf("parallel connect to %s: %d/%d independent connection(s) established, %d failed (%s)",
 			r.Forward.Email, len(sessions), n, len(errs), strings.Join(errs, "; "))
 	}
 	return sessions, nil
@@ -303,12 +303,12 @@ func (d *directPeer) connectDirect(ctx context.Context, tr *quic.Transport, r co
 	case r.Via != "":
 		afterFirstPunch = func() {
 			if err := d.sendRelayNudge(token); err != nil {
-				d.logf("relay: send nudge for token %s failed: %v", shortToken(token), err)
+				d.debugf("relay: send nudge for token %s failed: %v", shortToken(token), err)
 			}
 		}
 	case d.cfg.Direct.PunchFirst:
 		if err := d.send(METHOD_DIRECT_PUNCHING, 0, DirectPunching{Email: r.Forward.Email, Token: token}); err != nil {
-			d.logf("send punch-first nudge to %s failed: %v (peer will fall back to its timed delay)", r.Forward.Email, err)
+			d.debugf("send punch-first nudge to %s failed: %v (peer will fall back to its timed delay)", r.Forward.Email, err)
 		}
 	}
 	// **端点一到就先打洞**, 不等指纹: 两段式 offer(中继)里第一段只带中继端点 E, 而 C 那边的
@@ -339,7 +339,7 @@ func (d *directPeer) connectDirect(ctx context.Context, tr *quic.Transport, r co
 		// 协议, 但同一个 socket 上真实的 QUIC Initial 包(标准 TLS 1.3 握手)不容易被
 		// 针对性拦截。不再像以前那样从候选列表里盲选一条去赌, 而是对**所有**候选并行
 		// 发起真实拨号竞速, 谁先握手成功用谁(见 raceQUICDial)。
-		d.logf("path selection for %s: punch all failed (%v), falling back to a quic dial race across all candidates",
+		d.debugf("path selection for %s: punch all failed (%v), falling back to a quic dial race across all candidates",
 			r.Forward.Email, punchErr)
 		sess, err = d.raceQUICDialContext(ctx, tr, r.Forward.Email, final.Fingerprint, hs.addrs)
 	}
@@ -407,7 +407,7 @@ func (d *directPeer) receiveDatagrams(sess *directSession) {
 		}
 		sessionID, payload, err := parseDatagram(msg)
 		if err != nil {
-			d.logf("bad datagram from %s: %v", sess.addr, err)
+			d.debugf("bad datagram from %s: %v", sess.addr, err)
 			continue
 		}
 		entry := sess.udpEntry()
@@ -540,7 +540,7 @@ func (d *directPeer) requestPeerContext(ctx context.Context, r conf.ClientDirect
 	// 把本端的地址都打出来: 本地 socket 端口用于抓包定位, 各候选用于判断哪些路探到了、
 	// 哪些没探到 —— 排查直连问题时这些缺一不可。encrypt 一起打出来, 排查"punch 是不是
 	// 用了加密"不用再翻配置反推。
-	d.logf("requesting %s: local socket port %d, my candidates %v, encrypt=%v",
+	d.debugf("requesting %s: local socket port %d, my candidates %v, encrypt=%v",
 		r.Forward.Email, d.localUDPPort(), myCands, d.cfg.Direct.Encrypt)
 
 	req := DirectRequest{Email: r.Forward.Email, Tag: r.Forward.Tag, Token: token,
@@ -559,12 +559,12 @@ func (d *directPeer) requestPeerContext(ctx context.Context, r conf.ClientDirect
 		return "", nil, err
 	}
 	if hs.done != nil {
-		d.logf("server says %s has candidates %v (fingerprint %s)",
+		d.debugf("server says %s has candidates %v (fingerprint %s)",
 			r.Forward.Email, hs.addrs, shortFP(hs.done.Fingerprint))
 	} else {
 		// 半截 offer: 端点已经够开打了, 指纹还在路上 —— 让调用方立刻开始打洞, 与对端
 		// 那边的信令重叠。
-		d.logf("server sent the endpoint %v ahead of the peer certificate, punching while its fingerprint is still on the way",
+		d.debugf("server sent the endpoint %v ahead of the peer certificate, punching while its fingerprint is still on the way",
 			hs.addrs)
 		keep = true
 	}
@@ -634,7 +634,7 @@ func (d *directPeer) pickPeerAddr(email string, run *punchRun) (directCandidate,
 	// 把每条候选的 RTT、偏置、得分都打出来。选了哪条、为什么选它, 不打就只能靠猜;
 	// 而"为什么没走 IPv6"这类问题恰恰只有这一行答得了。收敛窗结束时还在探的候选会标成
 	// still probing —— 与"探过且失败"区分开, 免得误判成对方不可达。
-	d.logf("path selection for %s: %s", email, describeResults(results, winner))
+	d.debugf("path selection for %s: %s", email, describeResults(results, winner))
 	return winner, nil
 }
 
@@ -655,7 +655,7 @@ func (d *directPeer) dialQUICContext(ctx context.Context, tr *quic.Transport, em
 	if err != nil {
 		return nil, fmt.Errorf("quic dial %s: %w", peerAddr, err)
 	}
-	d.logf("quic connected to email %s at %s", email, peerAddr)
+	d.debugf("quic connected to email %s at %s", email, peerAddr)
 	sess := &directSession{conn: conn, addr: peerAddr, stats: stats}
 	// 必须马上 touch: lastUse 是 atomic.Int64 零值(unix 纪元), 不touch的话这条刚
 	// 拨通、还没来得及 acquire 的连接在 reapSessions 眼里"已经空闲了 50 多年"——
@@ -697,7 +697,7 @@ func (d *directPeer) raceQUICDialContext(ctx context.Context, tr *quic.Transport
 		}
 		attempted++
 		go func(c directCandidate) {
-			d.logf("quic dial race for %s: trying %s", email, c.Addr)
+			d.debugf("quic dial race for %s: trying %s", email, c.Addr)
 			sess, err := d.dialQUICContext(ctx, tr, email, c.Addr, fingerprint)
 			resultCh <- directDialAttempt{sess: sess, addr: c.Addr, err: err}
 		}(c)
@@ -713,7 +713,7 @@ func (d *directPeer) raceQUICDialContext(ctx context.Context, tr *quic.Transport
 			errs = append(errs, fmt.Sprintf("%s: %v", r.addr, r.err))
 			continue
 		}
-		d.logf("quic dial race for %s: %s answered first, using it", email, r.addr)
+		d.debugf("quic dial race for %s: %s answered first, using it", email, r.addr)
 		if len(route) != 0 {
 			d.putSession(email, r.sess, route...)
 		}
@@ -730,10 +730,10 @@ func (d *directPeer) drainDialRace(email, winnerAddr string, ch <-chan directDia
 	for i := 0; i < remaining; i++ {
 		r := <-ch
 		if r.err != nil {
-			d.logf("quic dial race for %s: %s failed (winner %s already in use): %v", email, r.addr, winnerAddr, r.err)
+			d.debugf("quic dial race for %s: %s failed (winner %s already in use): %v", email, r.addr, winnerAddr, r.err)
 			continue
 		}
-		d.logf("quic dial race for %s: %s also answered after %s already won, closing the extra connection",
+		d.debugf("quic dial race for %s: %s also answered after %s already won, closing the extra connection",
 			email, r.addr, winnerAddr)
 		_ = r.sess.conn.CloseWithError(0, "quic dial race: a faster candidate already won")
 	}
@@ -907,7 +907,7 @@ func (d *directPeer) reapSessions() {
 			delete(d.sessions, email)
 			// 在锁内取出、锁外关闭, 避免关连接的耗时挡住其它请求。
 			go func(email string, s *directSession) {
-				d.logf("closing idle quic session to %s (idle %s)", email, s.idleFor().Round(time.Second))
+				d.debugf("closing idle quic session to %s (idle %s)", email, s.idleFor().Round(time.Second))
 				_ = s.conn.CloseWithError(0, "idle")
 			}(email, s)
 		}
@@ -945,8 +945,8 @@ func (d *directPeer) logUDPTraffic() {
 		if !ok {
 			continue // 这一轮没有新流量, 或还没有上一轮可比
 		}
-		d.logf("direct udp %s -> email %s: sessions=%d up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
-			e.rule.Listen, e.rule.Forward.Email, e.sessionCount(),
+		d.logf("direct udp %s: sessions=%d up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
+			e.rule.Listen, e.sessionCount(),
 			snap.UpBytes, snap.UpPkts, snap.UpRate, snap.DownBytes, snap.DownPkts, snap.DownRate)
 	}
 }

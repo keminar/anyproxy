@@ -66,7 +66,7 @@ websocket:
                                        # relay legs ignore this — both legs are residents and punch first, and the VPS
                                        # only sends after that leg's nudge, so there's no ordering problem (see §6)
       rules:
-        - listen: "both://:13389"     # mstsc connects here
+        - listen: "both://127.0.0.1:13389"     # mstsc connects here
           forward:
             email: home@example.com  # final target C
             tag: rdp                 # which rule in C's forward[] to use (matched by tag)

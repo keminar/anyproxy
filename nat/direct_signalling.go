@@ -65,7 +65,7 @@ func (a *directSignalAttempt) publish(result string, targetResponded bool) {
 		if a.callback != nil {
 			a.callback(event)
 		}
-		log.Printf("nat direct signalling: from=%q to=%q result=%s target_responded=%t",
-			event.FromEmail, event.ToEmail, event.Result, event.TargetResponded)
+		log.Printf("nat direct signalling: result=%s target_responded=%t",
+			event.Result, event.TargetResponded)
 	})
 }

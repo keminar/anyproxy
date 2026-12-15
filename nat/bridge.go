@@ -145,7 +145,7 @@ func (b *Bridge) WritePump() (written int64, err error) {
 			nw, err = b.conn.Write(message)
 			if config.DebugLevel >= config.LevelDebugBody {
 				md5Val, _ := md5Byte(message)
-				log.Println("nat_debug_write_proxy", md5Val, err, "\n", string(message))
+				log.Println("nat_debug_write_proxy", md5Val, err, "bytes", len(message))
 			}
 			if err != nil {
 				return

@@ -400,6 +400,19 @@ func newDirectPeer(tag string, cfg conf.WsClient, forward map[string]string) *di
 	}
 }
 
+// Peer identities and endpoint candidates are only for explicit debugging.
+func directDebugf(format string, args ...any) {
+	if config.DebugLevel >= config.LevelDebug {
+		log.Printf(format, args...)
+	}
+}
+
+func (d *directPeer) debugf(format string, args ...any) {
+	if config.DebugLevel >= config.LevelDebug {
+		d.logf(format, args...)
+	}
+}
+
 func (d *directPeer) logf(format string, args ...interface{}) {
 	if d.quiet && config.DebugLevel < config.LevelDebug {
 		return

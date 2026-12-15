@@ -2,9 +2,9 @@
 
 The default config path is `conf/router.yaml` (specifiable with `-c`). Search order: current working directory `conf/` → program directory `conf/` → source directory `conf/`.
 
-`default` and `hosts` support hot reload (changing the file takes effect when `watcher: true`); other items require a restart.
+With `watcher: true`, supported settings such as `default` and `hosts` reload automatically. Listener changes require a restart.
 
-Configuration must be a single YAML document. Unknown or duplicate fields, type errors, invalid ACL entries, and invalid target policies reject the entire load; a failed reload retains the last valid configuration. An explicitly empty allowlist still means unrestricted.
+Use one YAML document. Invalid access-policy fields (including top-level and host allowIP), invalid targets or multiple documents reject the load. Unknown ordinary fields may be ignored; some non-policy type errors are logged as a count and other settings still apply. Failed reloads retain the last valid configuration. Empty IP allowlists are unrestricted; an empty receive.allow authorizes no peers. See [hot reload](hot-reload.md).
 
 HTTP requests pass the source allowlist before ordinary or WebSocket forwarding. The subscriber’s local proxy applies its own destination policy, and direct connections dial only a checked numeric address. If an external proxy handles DNS or egress, configure the destination ACL at that proxy’s egress.
 

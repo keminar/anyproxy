@@ -99,7 +99,7 @@ func handleDirectServer(c *Client, msg *Message) bool {
 		serverBroker.onPunching(c, msg)
 	default:
 		// d_punch / d_offer 是 B 下发给订阅方的方向, 订阅方不该往上发。
-		log.Printf("nat direct: unexpected %s from client email %s", msg.Method, c.Email)
+		directDebugf("nat direct: unexpected %s from client email %s", msg.Method, c.Email)
 	}
 	return true
 }
@@ -113,7 +113,7 @@ func handleDirectServer(c *Client, msg *Message) bool {
 func (b *directBroker) onPunching(c *Client, msg *Message) {
 	var p DirectPunching
 	if err := decodeDirect(msg.Body, &p); err != nil {
-		log.Printf("nat direct: bad punching from email %s: %v", c.Email, err)
+		directDebugf("nat direct: bad punching from email %s: %v", c.Email, err)
 		return
 	}
 	if p.Token == "" {
@@ -186,7 +186,7 @@ func admitDirectRequest(source, target, relay *Client) error {
 func (b *directBroker) onRequest(c *Client, msg *Message) {
 	var req DirectRequest
 	if err := decodeDirect(msg.Body, &req); err != nil {
-		log.Printf("nat direct: bad request from email %s: %v", c.Email, err)
+		directDebugf("nat direct: bad request from email %s: %v", c.Email, err)
 		return
 	}
 	signal := newDirectSignalAttempt(c, req)
@@ -254,19 +254,19 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
 		return
 	}
 	handedOff = true
-	log.Printf("nat direct: email %s -> %s, asked peer to listen and punch toward %v", c.Email, req.Email, reqCands)
+	directDebugf("nat direct: email %s -> %s, asked peer to listen and punch toward %v", c.Email, req.Email, reqCands)
 }
 
 // onReady C 报回自己的端点: 找到当初的请求方, 把端点转给它。
 func (b *directBroker) onReady(c *Client, msg *Message) {
 	var ready DirectReady
 	if err := decodeDirect(msg.Body, &ready); err != nil {
-		log.Printf("nat direct: bad ready from email %s: %v", c.Email, err)
+		directDebugf("nat direct: bad ready from email %s: %v", c.Email, err)
 		return
 	}
 	p := b.takeReady(msg.ID, c)
 	if p == nil {
-		log.Printf("nat direct: ready from email %s for unknown/expired request %d", c.Email, msg.ID)
+		directDebugf("nat direct: ready from email %s for unknown/expired request %d", c.Email, msg.ID)
 		return
 	}
 	if p.relay != nil {
@@ -288,7 +288,7 @@ func (b *directBroker) onReady(c *Client, msg *Message) {
 		replyOffer(p.asker, p.askerID, DirectOffer{Err: fmt.Sprintf("peer %s reported no certificate fingerprint", p.email)})
 		return
 	}
-	log.Printf("nat direct: email %s is ready with candidates %v", c.Email, readyCands)
+	directDebugf("nat direct: email %s is ready with candidates %v", c.Email, readyCands)
 	if replyOffer(p.asker, p.askerID, DirectOffer{
 		PeerAddrs: readyCands, PeerAddr: firstAddr(readyCands), Fingerprint: ready.Fingerprint}) {
 		result = "ready"
@@ -362,7 +362,7 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
 		return
 	}
 	handedOff = true
-	log.Printf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
+	directDebugf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
 }
 
 // onRelayReady 分派中继会话里两类 d_ready: VPS 报回的中继端点 E(role=open), C 报回的候选
@@ -382,7 +382,7 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 			return
 		}
 		rs.endpoint = eCands
-		log.Printf("nat direct relay: %s opened endpoint %v for %s<->%s", rs.vpsEmail, eCands, rs.aEmail, rs.cEmail)
+		directDebugf("nat direct relay: %s opened endpoint %v for %s<->%s", rs.vpsEmail, eCands, rs.aEmail, rs.cEmail)
 		// 在 VPS 上登记 A 腿(此刻已有 A 的候选): VPS 收到 A 的 nudge 后朝 A 打洞。
 		if err := b.sendRelayLeg(rs, rs.aEmail, rs.aCands); err != nil {
 			fail(fmt.Sprintf("relay %s disconnected while registering requester leg", rs.vpsEmail))
@@ -398,7 +398,7 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 		if rs.twoPhase {
 			replyOffer(rs.asker, rs.askerID, DirectOffer{
 				PeerAddrs: eCands, PeerAddr: firstAddr(eCands), EndpointOnly: true})
-			log.Printf("nat direct relay: session %s sent endpoint %v to %s ahead of the peer certificate",
+			directDebugf("nat direct relay: session %s sent endpoint %v to %s ahead of the peer certificate",
 				shortToken(rs.token), eCands, rs.aEmail)
 		}
 		// 让 C 朝 E 打洞(Relay=true: C 立即打并发 nudge)并回自己的候选+指纹(role=punchC)。
@@ -448,7 +448,7 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 		} else {
 			rs.signal.finish("failed", true)
 		}
-		log.Printf("nat direct relay: session %s ready, offered endpoint %v to %s", shortToken(rs.token), rs.endpoint, rs.aEmail)
+		directDebugf("nat direct relay: session %s ready, offered endpoint %v to %s", shortToken(rs.token), rs.endpoint, rs.aEmail)
 	}
 }
 

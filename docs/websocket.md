@@ -1,5 +1,7 @@
 # websocket 内网穿透
 
+**日志隐私：** `-debug` 可能输出对端账号和网络地址，请限制访问并在分享前脱敏。UUID 文件和 `receive.allow` 均应按凭据保护。若旧日志已泄露 UUID，请轮换凭据并同步更新授权对端。
+
 anyproxy 内置一套基于 websocket 长连接的内网穿透：**内网侧主动回连公网侧**，之后公网侧把流量经 websocket 送进内网。适合内网在 NAT 后、没有公网 IP 的场景（远程访问家里/公司的机器、暴露内网服务）。
 
 代码在 [nat/](../nat/) 包；配置在 `router.yaml` 的 `websocket` 段（[utils/conf/router.go](../utils/conf/router.go)）。
@@ -180,7 +182,7 @@ websocket:
     email: office
     direct:
       rules:
-        - listen: "both://:13389"    # 本机入口, mstsc 连这里; 协议前缀 tcp://(默认,可不写)/udp://both://
+        - listen: "both://127.0.0.1:13389"    # 本机入口, mstsc 连这里; 协议前缀 tcp://(默认,可不写)/udp://both://
           forward:
             email: home              # 直连到这个 email 的订阅端
             tag: rdp                 # 选对方 forward[] 里的哪条规则(白名单选号), 不是内网目标端口, 对方没配这个 tag 就拒绝
@@ -265,7 +267,7 @@ websocket:
     direct:
       encrypt: true   # 纯开关, 无需 uuid/receive.allow; 对 rules[] 与 -send/-recv 同时生效; 两端要一致
       rules:
-        - listen: "both://:13389"
+        - listen: "both://127.0.0.1:13389"
           forward:
             email: home
             tag: rdp
@@ -349,7 +351,7 @@ websocket:
     direct:
       punchFirst: true
       rules:
-        - listen: "both://:13389"     # mstsc 连这里
+        - listen: "both://127.0.0.1:13389"     # mstsc 连这里
           forward:
             email: home                # 最终目标 C
             tag: rdp
@@ -408,7 +410,7 @@ websocket:
 
 `allow` 里的 `email` 只是备注/查找用——标明这个 `uuid` 是谁的机器，服务端（B）从不校验它，任何一个拿到合法账号密码的人都能在自己的 `client.email` 里填别人的地址（`email` 本来就"用于定位用户，不鉴权"，见「配置字段」）。真正的凭证是 `uuid`：对端必须自带与这里配置一致的 `websocket.client.uuid`，才能通过校验（直连路径是精确比对，中继路径是能否用它解密，见下）。
 
-发送方的 `websocket.client.uuid` 不可手动配（配置文件里没有这个字段）：启动时自动生成一个随机值，持久化到配置文件同目录、同名的**隐藏文件**（`router.yaml` 对应 `.router.uuid`，`office.yaml` 对应 `.office.uuid`；Windows 上还会打上隐藏属性。生成后会打在启动日志里，方便复制），重启不会变。它是程序自己维护的状态而不是配置，所以不跟 `router.yaml` 摆在一起显眼处——拷贝配置时别顺手把它也带走，两台机器同一个 uuid 等于同一个身份。老版本留下的 `router.uuid`（不带点）在下次启动时会被自动改名成 `.router.uuid`，uuid 的值不变，对端 `receive.allow` 不用改。去发送方的启动日志抄一次这个值，填进接收方这里的 `allow[].uuid` 即可。
+发送方的 `websocket.client.uuid` 不可手动配（配置文件里没有这个字段）：启动时自动生成一个随机值，持久化到配置文件同目录、同名的**隐藏文件**（`router.yaml` 对应 `.router.uuid`，`office.yaml` 对应 `.office.uuid`；Windows 上还会打上隐藏属性。不会记录原值，请按密钥保护该文件），重启不会变。它是程序自己维护的状态而不是配置，所以不跟 `router.yaml` 摆在一起显眼处——拷贝配置时别顺手把它也带走，两台机器同一个 uuid 等于同一个身份。老版本留下的 `router.uuid`（不带点）在下次启动时会被自动改名成 `.router.uuid`，uuid 的值不变，对端 `receive.allow` 不用改。从发送方的 UUID 状态文件安全读取并传递该值，填进接收方这里的 `allow[].uuid` 即可。
 
 身份是按**配置文件**分的，不是按物理机器：同一份配置文件下的多个 `client` 块（`websocket.clients[]`）共用一个 uuid；但用 `-c` 指向不同的配置文件（哪怕在同一目录下）会各自生成独立的 uuid，不会共用——这与"一份配置文件本身就是一份独立、可单独拷贝到别处的设置"这个前提一致，不去猜测两份配置是不是描述同一台物理机器。
 
@@ -690,7 +692,7 @@ websocket:
 | `pass` | 鉴权密码，**与服务端一致**；参与 token 计算，漏配会鉴权失败。与 `key` 二选一。服务端要求它至少 18 位、英文字母和数字都要有，但这条强度校验只在服务端做——本机不判断，弱密码照样会拿去发起连接，让新版本订阅端也能连尚未升级的旧服务端 |
 | `key` | 鉴权私钥（`anyproxy -genkey` 生成），与 `pass` 二选一、都配时用它；对应公钥配在服务端 `users[].key` |
 | `email` | 本订阅端身份，用于服务端/对端定位（HTTP 路径辅助、TCP 路径按它匹配 `server.forward.email`、文件传输 `-to`/`receive.allow` 按它查表）。非空，本身不参与鉴权、也不是安全边界 |
-| `uuid` | 这份配置的身份凭证，用于端到端对端鉴权，不发送给 B。**不可在配置文件里配**：启动时自动生成并持久化到配置文件同目录、同名的隐藏文件（`router.yaml` 对应 `.router.uuid`），重启不变；`-c` 指向不同配置文件各自独立、不共用。生成后打在启动日志里，复制给对端配进它的 `receive.allow[].uuid`。见「文件传输」 |
+| `uuid` | 这份配置的身份凭证，用于端到端对端鉴权，不发送给 B。**不可在配置文件里配**：启动时自动生成并持久化到配置文件同目录、同名的隐藏文件（`router.yaml` 对应 `.router.uuid`），重启不变；`-c` 指向不同配置文件各自独立、不共用。从状态文件安全读取并传递给对端配进它的 `receive.allow[].uuid`。见「文件传输」 |
 | `subscribe` | HTTP 头订阅规则数组，每条 `{key, val}`；路径 A 用 |
 | `forward` | 裸 TCP 转发目标规则数组（路径 B），每条 `{tag, target}`，见下 |
 | `direct.accept` | `true` 时起 QUIC 监听并把端点通告给服务端，允许其它订阅方直连自己（路径 C，见下）；监听按需起、空闲释放，平时不占端口 |
@@ -796,8 +798,8 @@ websocket:
 
 | 字段 | 说明 |
 |------|------|
-| `listen` | 本机入口监听地址，如 `:13389`；`:13389` 绑 `[::]` 双栈，IPv4 客户端也能连。可带协议前缀 `tcp://`(默认,可不写)/`udp://`/`both://`，如 `both://:13389`——两种协议在 QUIC 上走不同承载（stream / datagram），见下文「TCP 与 UDP」；`both://` 常用于 RDP |
-| `allowIP` | 可选。限制访问本条 `listen` 的 TCP/UDP 源 IP，例如 `["127.0.0.1", "::1", "192.168.1.0/24"]`。支持 IPv4、IPv6 和 CIDR；不填或 `[]` 不限制。地址写错时跳过整条监听规则并记录日志。此项不替代接收方鉴权 |
+| `listen` | 本机入口监听地址，如 `:13389`；`:13389` 绑 `[::]` 双栈，IPv4 客户端也能连。可带协议前缀 `tcp://`(默认,可不写)/`udp://`/`both://`，如 `both://127.0.0.1:13389`——两种协议在 QUIC 上走不同承载（stream / datagram），见下文「TCP 与 UDP」；`both://` 常用于 RDP |
+| `allowIP` | 可选。限制访问本条 `listen` 的 TCP/UDP 源 IP，例如 `["127.0.0.1", "::1", "192.168.1.0/24"]`。支持 IPv4、IPv6 和 CIDR；不填或 `[]` 不限制，绑定非回环地址时会提示未限制来源。地址写错时跳过整条监听规则并记录日志。此项不替代接收方鉴权 |
 | `forward.email` | 直连到这个 email 的订阅方（即 C，须与本条 `server` 连接下的另一订阅方一致） |
 | `forward.tag` | 告诉 C 用它自己 `client.forward[]` 里 `tag` 等于这个值的哪条规则；**不是**要 dial 的内网目标端口，也不是上面 `listen` 的端口——它从来就不是端口号，只是个字符串选择器（此字段以前叫 `forwardPort`，类型是 `uint16`，容易被当成端口看待，现已改名为 `tag`、类型是 `string`）。故意设计成白名单选号：没有它 A 只凭 `email` 就能让 C 转发到 C 配过的任意内网目标，有了它 C 只认自己 `forward` 里列出的 tag，未列出的一律拒绝 |
 | `via` | 可选。填一台公网 VPS 的 email(那台需开 `direct.relay`)，则经它盲转发到 `email`(最终目标 C)，而非直连；留空=直连。适用 A、C 都在受限 CGNAT 后彼此打不通、但各自能连通 VPS 的场景，见「经 VPS 盲转发中继」 |
@@ -864,7 +866,7 @@ websocket:
 - **直连打洞失败没有中继回落**：A 的入口连接会直接被关掉，日志打 `nat direct entry ... failed: no path to <email>: <每条候选卡在哪>`。这是设计如此，不是 bug——直连和中继是两条独立路径，互不兜底；要经中继就配 `server.forward`，不要指望 `direct` 失败会自动退回去。
 - **`-send` 打洞失败同理，退出码非零、一个字节都不传**：常见原因是双方都在严格 NAT/CGNAT 后面、所有候选（反射器 v4/v6、端口映射、手工配置的 `direct.lanAddrs`）连同打洞全灭后的 QUIC 拨号竞速兜底全部失败——终端上会打印 `send: direct connect to <email> failed, nothing was sent: ...`，带着每条候选的失败原因。
 - **收文件的一端没配 `receive.dir`**：发送端会收到 `peer does not accept files (websocket.client.receive.dir is not set)` 并非零退出；这不是打洞失败，是对端明确拒绝，检查 C 的配置而不是查网络。
-- **`receive.allow` 里 email 对了，但 `uuid` 没抄对**：直连报 `email %s is not in websocket.client.receive.allow, or its uuid does not match`；中继因为 uuid 直接是加密密钥，对不上会在解密阶段失败（错误信息不会明说"uuid 不对"，因为中继路径这一步本来就无法区分"密钥错"和"数据被篡改"，两者都必须一律拒绝）。去发送方的启动日志确认 `websocket.client.uuid` 到底是什么，跟接收方 `receive.allow[].uuid` 挑战应答。
+- **`receive.allow` 里 email 对了，但 `uuid` 没抄对**：直连报 `email %s is not in websocket.client.receive.allow, or its uuid does not match`；中继因为 uuid 直接是加密密钥，对不上会在解密阶段失败（错误信息不会明说"uuid 不对"，因为中继路径这一步本来就无法区分"密钥错"和"数据被篡改"，两者都必须一律拒绝）。从发送方的 UUID 状态文件确认 `websocket.client.uuid` 到底是什么，与接收方的 `receive.allow[].uuid` 核对。
 - **`receive.allow` 留空**：现在语义是"谁都不接受"，不是旧版的"不限制"——uuid 缺失时没法做身份比对，也没法给中继派生密钥，没有"不限制"这个选项了，必须显式配对方。
 
 ## 示例
