@@ -22,26 +22,39 @@ type Client struct {
 	// The websocket connection.
 	conn *websocket.Conn
 
-	// Buffered channel of outbound messages.
+	// Buffered channel of outbound messages. It is never closed: lifecycle shutdown
+	// uses done, while slots provides bounded per-client backpressure.
 	send chan *Message
+
+	lifecycleMu sync.Mutex
+	done        chan struct{}
+	slots       chan struct{}
+	closed      bool
+
+	// TCP bridges live as long as this exact WebSocket client. Keeping a separate
+	// set lets disconnect also close bridges that have received a TCP half-close.
+	tcpBridgeMu   sync.Mutex
+	tcpBridges    map[*Bridge]struct{}
+	tcpBridgeGone bool
 
 	// 用户
 	User string
 
 	Email string
+	peerHost string // subscriber-side Host used for the authenticated WS profile
 
-	// RemoteIP 是这条连接建立时的 TCP 对端 IP。服务端(serveWs)才赋值, 订阅方侧
-	// 保持零值。用对端地址而不是 X-Real-IP 等头部: 头部由客户端自己写, 可被伪造,
-	// 生命周期事件里把它当"这台机器从哪连过来"的证据会误导排障。
-	RemoteIP string
+	// AuthData is immutable application-owned admission data for this connection.
+	AuthData any
+
+	// RemoteIP 由服务端在握手时解析；只有可信代理提供的客户端 IP 才会被采纳。
+	RemoteIP         string
+	remoteIPViaProxy bool
 
 	// 订阅特征
 	Subscribe []SubscribeMessage
 
-	// 以下两个仅订阅方(client)侧使用, 服务端(nat/conn.go 的 serveWs 构造 Client 时)不赋值,
-	// 保持零值即可(服务端连接不会走 localReadPump/dialForCreate)
-	bridge  *BridgeHub        // 替代原全局 LocalBridge, 每条 server 连接一份, 避免多连接间请求ID撞车
-	forward map[string]string // 替代原全局 localForward, 每条 server 连接一份, 避免入口 tag 撞车
+	bridge  *BridgeHub        // 固定使用接入时绑定的桥接表，避免跨连接或服务代际错投
+	forward map[string]string // 仅订阅方使用，每条连接一份，避免入口 tag 撞车
 
 	// tag 日志前缀, 区分多条并发连接。服务端(nat/conn.go 的 serveWs)按连接序号生成,
 	// 订阅方(nat/handler.go)用 cfg.Connect, 两套编号各自只在自己进程的日志里有意义。
@@ -51,6 +64,7 @@ type Client struct {
 	// 服务端侧不存端点: 端点由对端在收到请求时当场探测并回报, 不预先缓存。
 	directMu sync.Mutex
 	direct   *directPeer
+	peerTCP  peerTCPClient // local broker TCP streams, scoped to this exact WS connection
 
 	// UDP 中继运行时(仅订阅方侧, 见 nat/relay_udp_client.go)。与 direct 一样挂在
 	// wsClientConn 上, 每次重连重新挂到新的 Client。
@@ -59,7 +73,8 @@ type Client struct {
 	// receive 仅订阅方侧: 接收文件的配置, 供文件中继在这条连接上收文件时查
 	// receive.dir/allow(见 file_relay.go 的 onFileRelayOpen)。不要求开 direct.accept——
 	// 中继路径不依赖 QUIC 直连那一套。
-	receive conf.ClientReceive
+	receive     conf.ClientReceive
+	liveReceive func(*Client) conf.ClientReceive // file/WOL relay; resolved at each open
 
 	// uuid 仅订阅方侧: 这台机器的身份凭证(websocket.client.uuid), 当自己是文件中继
 	// 发起方时用来派生会话加密密钥(见 file_relay.go 的 sendFileViaRelay)。B 完全不
@@ -75,6 +90,9 @@ type Client struct {
 	// 服务端和常驻订阅端是有用的运行记录, 在一条"传完就退"的命令里只是噪音, 而且
 	// 恰好夹在进度和结果之间。
 	quiet bool
+
+	// Enable outbound TCP-forward timing on the server side only.
+	traceForwardWrites bool
 }
 
 // quietLog 按 quiet 决定这条运行日志打不打。
@@ -83,6 +101,73 @@ func (c *Client) quietLog(format string, args ...interface{}) {
 		return
 	}
 	log.Printf(format, args...)
+}
+
+func (c *Client) initLifecycle() {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.done != nil {
+		return
+	}
+	c.done = make(chan struct{})
+	c.slots = make(chan struct{}, cap(c.send))
+	for i := 0; i < cap(c.send); i++ {
+		c.slots <- struct{}{}
+	}
+}
+
+func (c *Client) enqueue(message *Message) error {
+	c.initLifecycle()
+	select {
+	case <-c.done:
+		return errClientClosed
+	case <-c.slots:
+	}
+	return c.enqueueReserved(message)
+}
+
+func (c *Client) enqueueReserved(message *Message) error {
+	c.lifecycleMu.Lock()
+	if c.closed {
+		c.lifecycleMu.Unlock()
+		c.slots <- struct{}{}
+		return errClientClosed
+	}
+	if c.traceForwardWrites && message.isTCPForwardMessage() {
+		// The timestamp belongs to this queue admission, not the caller's message.
+		queued := *message
+		queued.queuedAt = time.Now()
+		message = &queued
+	}
+	// A slot was reserved above, so this send cannot block while the lifecycle
+	// lock excludes a concurrent close.
+	c.send <- message
+	c.lifecycleMu.Unlock()
+	return nil
+}
+
+func (c *Client) releaseSlot() {
+	c.slots <- struct{}{}
+}
+
+func (c *Client) closeLifecycle() {
+	c.initLifecycle()
+	c.lifecycleMu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.done)
+	}
+	c.lifecycleMu.Unlock()
+}
+
+func (c *Client) isClosed() bool {
+	c.initLifecycle()
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // nextRelayID 文件中继请求的下一个本地 ID。
@@ -118,43 +203,155 @@ func (c *Client) uplinkOf() *udpUplink {
 	return c.uplink
 }
 
+const slowForwardWrite = 200 * time.Millisecond
+
+// Log all CREATE writes and failures; sample slow data writes per WS connection.
+func (c *Client) logForwardWrite(m *Message, stage string, queueWait, writeElapsed time.Duration, queueDepth, encodedBytes int, err error, lastSlowDataLog *time.Time) {
+	if m.queuedAt.IsZero() {
+		return
+	}
+	if m.Method != METHOD_CREATE && err == nil {
+		if m.Method != "" || (queueWait < slowForwardWrite && writeElapsed < slowForwardWrite) {
+			return
+		}
+		now := time.Now()
+		if now.Sub(*lastSlowDataLog) < time.Second {
+			return
+		}
+		*lastSlowDataLog = now
+	}
+	method := m.Method
+	if method == "" {
+		method = "data"
+	}
+	log.Printf("nat_forward_ws_write ws_conn=%q forward_id=%d method=%s stage=%s queue_wait=%s write_elapsed=%s queue_depth=%d queue_capacity=%d encoded_bytes=%d err=%v",
+		c.tag, m.ID, method, stage, queueWait, writeElapsed, queueDepth, cap(c.send), encodedBytes, err)
+}
+
+func (c *Client) writeMessage(message *Message, lastSlowDataLog *time.Time) (stage string, err error) {
+	var writeStart time.Time
+	var encodedBytes int
+	if !message.queuedAt.IsZero() {
+		writeStart = time.Now()
+		queueWait, queueDepth := writeStart.Sub(message.queuedAt), len(c.send)
+		defer func() {
+			c.logForwardWrite(message, stage, queueWait, time.Since(writeStart), queueDepth, encodedBytes, err, lastSlowDataLog)
+		}()
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return "set-data-deadline", err
+	}
+	w, err := c.conn.NextWriter(websocket.BinaryMessage)
+	if err != nil {
+		return "next-writer", err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = w.Close()
+		}
+	}()
+
+	if config.DebugLevel >= config.LevelDebugBody {
+		md5Val, _ := md5Byte(message.Body)
+		log.Println("nat_debug_write_websocket", message.ID, message.Method, md5Val, "\n", string(message.Body))
+	}
+	msgByte, err := message.encode()
+	if err != nil {
+		return "encode", err
+	}
+	encodedBytes = len(msgByte)
+	if !writeStart.IsZero() {
+		writeStart = time.Now()
+	}
+	n, err := w.Write(msgByte)
+	if err != nil {
+		return "write-frame", err
+	}
+	if n != len(msgByte) {
+		return "write-frame", io.ErrShortWrite
+	}
+	closed = true
+	if err := w.Close(); err != nil {
+		return "close-writer", err
+	}
+	return "write-frame", nil
+}
+
+func (c *Client) writePing() (string, error) {
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return "set-ping-deadline", err
+	}
+	if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+		return "write-ping", err
+	}
+	return "", nil
+}
+
+func (c *Client) writeClose() (string, error) {
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return "set-close-deadline", err
+	}
+	body := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
+	if err := c.conn.WriteMessage(websocket.CloseMessage, body); err != nil {
+		return "write-close", err
+	}
+	return "client-lifecycle-closed", nil
+}
+
 // 写数据到websocket的对端
 func (c *Client) writePump() {
+	c.initLifecycle()
 	ticker := time.NewTicker(pingPeriod)
+	exitStage := "client-lifecycle-closed"
+	var exitErr error
 	defer func() {
 		ticker.Stop()
-		c.conn.Close()
+		if exitErr != nil && !c.isClosed() {
+			// A terminal writer failure must release producers waiting on queue
+			// backpressure even if the read pump is itself blocked in Hub.Send.
+			c.hub.Unregister(c)
+		}
+		if exitErr != nil {
+			c.quietLog("[%s] websocket write pump exit email=%s stage=%s err=%v", c.tag, c.Email, exitStage, exitErr)
+		} else {
+			c.quietLog("[%s] websocket write pump exit email=%s stage=%s", c.tag, c.Email, exitStage)
+		}
+		if err := c.conn.Close(); err != nil {
+			c.quietLog("[%s] websocket connection close email=%s err=%v", c.tag, c.Email, err)
+		}
 	}()
+	var lastSlowDataLog time.Time
+	write := func(message *Message) bool {
+		c.releaseSlot()
+		exitStage, exitErr = c.writeMessage(message, &lastSlowDataLog)
+		return exitErr == nil
+	}
+
 	for {
 		select {
-		case message, ok := <-c.send: //ok为判断channel是否关闭
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if !ok {
-				// -send/-recv 收尾时正是这么退的(hub 注销 -> 关 send), 不是异常。
-				c.quietLog("nat_debug_client_send_chan_close")
-				// The hub closed the channel.
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
-
-			w, err := c.conn.NextWriter(websocket.BinaryMessage)
-			if err != nil {
-				return
-			}
-
-			if config.DebugLevel >= config.LevelDebugBody {
-				md5Val, _ := md5Byte(message.Body)
-				log.Println("nat_debug_write_websocket", message.ID, message.Method, md5Val, "\n", string(message.Body))
-			}
-			msgByte, _ := message.encode()
-			w.Write(msgByte)
-			if err := w.Close(); err != nil {
+		case message := <-c.send:
+			if !write(message) {
 				return
 			}
 		case <-ticker.C:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			exitStage, exitErr = c.writePing()
+			if exitErr != nil {
 				return
+			}
+		case <-c.done:
+			// No new message can be admitted after done closes. Drain everything
+			// already accepted before closing the websocket.
+			for {
+				select {
+				case message := <-c.send:
+					if !write(message) {
+						return
+					}
+				default:
+					exitStage, exitErr = c.writeClose()
+					return
+				}
 			}
 		}
 	}
@@ -162,10 +359,7 @@ func (c *Client) writePump() {
 
 // 服务器从websocket的客户端读取数据
 func (c *Client) serverReadPump() {
-	defer func() {
-		c.hub.unregister <- c
-		c.conn.Close()
-	}()
+	defer c.hub.Disconnect(c)
 	c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	c.conn.SetPongHandler(func(string) error { c.conn.SetReadDeadline(time.Now().Add(pongWait)); return nil })
 	for {
@@ -185,6 +379,9 @@ func (c *Client) serverReadPump() {
 			md5Val, _ := md5Byte(msg.Body)
 			log.Println("nat_debug_read_from_websocket", msg.ID, msg.Method, md5Val)
 		}
+		if c.hub.peerTCP.handle(c, msg) {
+			continue
+		}
 		// 直连信令不进数据面: 服务端只转交地址, 不参与 A<->C 的字节转发。
 		if handleDirectServer(c, msg) {
 			continue
@@ -198,14 +395,12 @@ func (c *Client) serverReadPump() {
 		if handleFileRelayServer(c, msg) {
 			continue
 		}
-		// 先取一份快照再投递(见 conn.go 的 serverState)。拿不到 bridge 只有两种情况:
-		// 服务没起来, 或者本用例已经收尾、这条连接是上一轮残留的 goroutine。以前这里
-		// 直接解引用全局指针, 那两种情况下就是 nil 崩溃。
-		b := currentServerState().bridge
-		if b == nil {
-			continue
+		// 每条服务端 websocket 固定使用接入时绑定的 BridgeHub；全局状态热切换时，
+		// 旧连接不会把消息误投到新一代 bridge 表。
+		if c.bridge != nil && (msg.Method == "" || msg.Method == METHOD_CLOSE) {
+			msg.bridgeOwner = c
+			c.bridge.broadcast <- msg
 		}
-		b.broadcast <- msg
 	}
 }
 
@@ -229,6 +424,9 @@ func (c *Client) localReadPump() {
 			log.Println(trace.ID(msg.ID), c.tag, "nat_local_read_from_websocket_message", msg.Method, md5Val)
 		}
 
+		if handlePeerTCPClient(c, msg) {
+			continue
+		}
 		// 直连信令(d_punch / d_offer)由直连运行时消费, 不走 bridge。
 		if handleDirectClient(c, msg) {
 			continue
@@ -243,6 +441,9 @@ func (c *Client) localReadPump() {
 		}
 
 		if msg.Method == METHOD_CREATE {
+			if msg.Type == ConnTCP {
+				log.Printf("nat_forward_create_received server=%q forward_id=%d entry_tag=%q", c.tag, msg.ID, msg.Tag)
+			}
 			// ConnHTTP: dial 本地代理; ConnTCP: 按入口端口查写死的 target。
 			// 查不到 target 或 dial 失败: 不建 bridge, 回 CLOSE 让服务端拆链。
 			proxConn, derr := dialForCreate(c, msg)
@@ -252,7 +453,9 @@ func (c *Client) localReadPump() {
 				// nat/message.go): 否则服务端只看得到"连接没数据就断了", 真正的原因
 				// (比如查不到 forward 映射)只留在这台机器自己的本地日志里。
 				closeMsg := &Message{ID: msg.ID, Type: msg.Type, Method: METHOD_CLOSE, Body: []byte(derr.Error())}
-				c.hub.broadcast <- &CMessage{client: c, message: closeMsg}
+				if err := c.hub.Send(&CMessage{client: c, message: closeMsg}); err != nil {
+					log.Println(trace.ID(msg.ID), c.tag, "nat_local_debug send close error", err)
+				}
 				continue
 			}
 			b := c.bridge.Register(c, msg.ID, msg.Type, proxConn)

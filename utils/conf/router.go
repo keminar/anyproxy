@@ -1,8 +1,12 @@
 package conf
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -208,7 +212,7 @@ type DirectForwardTarget struct {
 // ClientDirect 订阅方(A侧)的直连入口规则。
 //
 // 与 ServerForward 的区别: ServerForward 的入口在服务端(B)上、数据经 websocket 由 B 转发;
-// 这里的入口在订阅方(A)自己机器上、数据走 A<->C 直连, B 只参与交换地址的信令。
+// The subscriber (A) owns the entry listener; Via selects the data path.
 //
 // Listen 可以带协议前缀, 形如 "both://:13389"(等价的还有 "tcp://"/"udp://", 不写
 // 前缀按 tcp): 协议与要监听的地址写在一起, 一眼就能看出这个监听口子是什么协议——
@@ -224,15 +228,22 @@ type ClientDirect struct {
 	Listen  string              `yaml:"listen"`  //本机入口监听地址, 可带协议前缀, 如 ":13389"、"both://:13389"
 	Forward DirectForwardTarget `yaml:"forward"` //连去哪个订阅方、用它的哪条 forward 规则(见 DirectForwardTarget)
 
-	// Via 经这个 email 对应的订阅方(一台公网 VPS, 需开 direct.relay)做**盲转发中继**到
-	// Forward.Email(最终目标 C): A、C 各自和 VPS 打洞, QUIC/TLS 仍在 A<->C 端到端, VPS 只在
-	// 传输层盲转发不透明 UDP 包(看不到明文)。留空=直连 C(现状, 不经任何中继)。
+	// AllowIP 限制访问本机入口的 TCP/UDP 源 IP，支持 IPv4、IPv6 和 CIDR；空列表不限制。
+	AllowIP []string `yaml:"allowIP,omitempty"`
+
+	// Via is empty for direct QUIC. The exact value "relay" selects the broker's
+	// WebSocket TCP relay without fallback. Other values identify a public VPS
+	// with direct.relay enabled for blind UDP forwarding of end-to-end QUIC/TLS.
 	//
 	// 适用 A、C 都在受限 CGNAT 后、彼此直连打不通、但各自能连通公网 VPS 的场景。VPS 无需为每对
 	// A-C 配 forward/direct/receive.allow, 只需一个 direct.relay 总开关。详见
 	// docs/direct-relay-design.md。
 	Via string `yaml:"via"`
 }
+
+// UsesWebSocketRelay reports whether this entry explicitly selects broker TCP relay.
+// The reserved value is exact and case-sensitive; other nonempty values are VPS emails.
+func (d ClientDirect) UsesWebSocketRelay() bool { return d.Via == "relay" }
 
 // Protocol 从 Listen 的协议前缀解出协议名; 没写前缀返回空串(WantTCP 按 tcp 处理)。
 func (d ClientDirect) Protocol() string { proto, _ := splitListenScheme(d.Listen); return proto }
@@ -302,7 +313,7 @@ type DirectSettings struct {
 	// 密钥从本次会话的一次性 token 派生(见 nat/direct_crypto.go 的 deriveDirectSessionKeys),
 	// **不依赖 uuid/receive.allow**:打洞包加密的唯一目的是防 DPI、不承担鉴权(鉴权在别处),
 	// 密钥只需"两边都有、DPI 中间盒没有"——token 由 A 生成、经服务端 B 的信令发给对端, 正好
-	// 满足。所以这是个纯开关, 打开即用, 不需要任何身份配置。
+	// 满足。这个开关不改变 QUIC 的 UUID 证明要求。
 	//
 	// 按 client 一次性开关, 不是每条 rules[] 规则单独配: 对 rules[] 端口转发与 -send/-recv
 	// 文件传输同时生效。纯 opt-in: 默认 false 时协议与之前完全一样(明文), 零行为变化。
@@ -526,7 +537,7 @@ type ServerUser struct {
 	//
 	// 相比密码的两个好处: 鉴权走挑战-应答, 不依赖两端时钟同步(密码方案的 token 带
 	// 时间戳, 时差超限即连不上); 服务端只存公钥, 配置泄露也无法用于登录。
-	Key     string `yaml:"key"`
+	Key string `yaml:"key"`
 	// Keys 是同一账号可用的**多把** Ed25519 公钥(base64)。它只由程序注入
 	// (cloudme-broker 从库里取"这个用户登记过的全部钥匙"), 不从 yaml 读: 配置
 	// 文件表达的是"这个文件里写死的一把", 而动态鉴权模式下钥匙是活的, 随时
@@ -540,9 +551,9 @@ type ServerUser struct {
 
 // WsServer 服务端(tunnel侧)websocket配置。配了 server.listen 才起服务。
 type WsServer struct {
-	Listen  string          `yaml:"listen"`  //websocket 监听地址
-	Users   []ServerUser    `yaml:"users"`   //鉴权账号数组, 每条 {user, pass, disable}, 不同订阅方各用各的账号
-	AllowIP []string        `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 同时约束 WebSocket 订阅方与裸 TCP 转发入口(forward.listen)
+	Listen  string       `yaml:"listen"`  //websocket 监听地址
+	Users   []ServerUser `yaml:"users"`   //鉴权账号数组, 每条 {user, pass, disable}, 不同订阅方各用各的账号
+	AllowIP []string     `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 同时约束 WebSocket 订阅方与裸 TCP 转发入口(forward.listen)
 	// 可信反向代理(CIDR/单IP): server 挂在 nginx 等代理后面时配置它, 此时客户端 IP
 	// 取代理覆盖写入的 X-Real-IP 头(nginx: proxy_set_header X-Real-IP $remote_addr;),
 	// allowIP 白名单与 Client.RemoteIP 都以该 IP 为准。启用白名单时，可信代理必须
@@ -807,36 +818,201 @@ func LoadRouterConfig(configPath string) (cnf Router, err error) {
 	if err != nil {
 		return
 	}
-	err = yaml.Unmarshal(data, &cnf)
-	if terr, ok := err.(*yaml.TypeError); ok {
-		// 字段类型不匹配(比如 receive.allow 还是旧版的纯 email 字符串, 解不进新的
-		// {email,uuid} 结构)不该拖累整个服务起不来: yaml.v2 对这类错误是尽力而为
-		// 解析, 出错的字段留空、其余字段正常解出, 这里只打警告, 不当成致命错误。
-		// 留空的字段按各自类型的零值语义生效(比如 receive.allow 留空 = 谁都不接受),
-		// 不是"这个功能悄悄用了旧值", 只是"这个功能没配对, 先不生效"。
-		for _, e := range terr.Errors {
-			log.Printf("config file %s has a type error (that field is left empty, rest of the config still applies): %s", configPath, e)
-		}
-		err = nil
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	var parsed *Router
+	decodeErr := decoder.Decode(&parsed)
+	typeErr, partial := decodeErr.(*yaml.TypeError)
+	if parsed == nil || (decodeErr != nil && !partial) {
+		// yaml.v2 can include raw scalar values (such as credentials) in errors.
+		return Router{}, errors.New("invalid router YAML: expected a single mapping")
 	}
-	if err == nil {
-		// 按当前系统把 tun.<os> 分块压平进扁平字段, 消费者无需感知分块
-		cnf.Tun.applyOS(runtime.GOOS)
-		// mode: tcpcopy 归一为 tcpcopy.enable(与旧写法统一, 消费方只看 Enable; 热重载安全)
-		if cnf.Mode == "tcpcopy" {
-			cnf.TcpCopy.Enable = true
-		}
-		// 没配 websocket.client(s).uuid 的话在这里补上(自动生成+持久化, 见 uuid.go),
-		// 不然订阅端每次启动身份都不一样, 对端 receive.allow 就没法配。
-		if uerr := ensureClientUUID(configPath, &cnf.Websocket); uerr != nil {
-			err = uerr
-		}
-		// 密码强度不达标的服务端账号直接停用(见 password.go), 不阻塞其余配置加载。
-		validateServerUsers(configPath, &cnf.Websocket)
-		// sendRecvOnly 配了 receive.dir 会导致这条配置永远收不到文件(见 password.go), 只提示。
-		warnSendRecvOnlyReceive(configPath, &cnf.Websocket)
+	var extra any
+	if err = decoder.Decode(&extra); err != io.EOF {
+		return Router{}, errors.New("invalid router YAML: expected exactly one document")
 	}
-	return
+	cnf = *parsed
+	if err = validateRouterPolicyShape(data); err != nil {
+		return Router{}, err
+	}
+	if err = cnf.validateACLs(); err != nil {
+		return Router{}, err
+	}
+	if partial {
+		log.Printf("config file %s: ignored %d field type error(s); remaining settings still apply", configPath, len(typeErr.Errors))
+	}
+	// Flatten OS-specific settings and normalize the legacy tcpcopy mode.
+	cnf.Tun.applyOS(runtime.GOOS)
+	if cnf.Mode == "tcpcopy" {
+		cnf.TcpCopy.Enable = true
+	}
+	if err = ensureClientUUID(configPath, &cnf.Websocket); err != nil {
+		return Router{}, err
+	}
+	// Weak server passwords disable the affected accounts; they never grant access.
+	validateServerUsers(configPath, &cnf.Websocket)
+	warnSendRecvOnlyReceive(configPath, &cnf.Websocket)
+	return cnf, nil
+}
+
+// Skip values outside the access-policy projection, even when they contain
+// mappings. They are interpreted exclusively by the normal, permissive decoder.
+type ignoredPolicyValue struct{}
+
+func (*ignoredPolicyValue) UnmarshalYAML(func(any) error) error { return nil }
+
+// Audit rules that can otherwise silently become unrestricted or fall back to a
+// different route after yaml.v2 drops an invalid field from the main config.
+func validateRouterPolicyShape(data []byte) error {
+	type fields = map[string]ignoredPolicyValue
+	type hostPolicy struct {
+		Name    string   `yaml:"name"`
+		Match   string   `yaml:"match"`
+		Target  string   `yaml:"target"`
+		AllowIP []string `yaml:"allowIP"`
+		Extra   fields   `yaml:",inline"`
+	}
+	type entryPolicy struct {
+		AllowIP []string `yaml:"allowIP"`
+		Extra   fields   `yaml:",inline"`
+	}
+	type directPolicy struct {
+		Rules []entryPolicy `yaml:"rules"`
+		Extra fields        `yaml:",inline"`
+	}
+	type clientPolicy struct {
+		Direct directPolicy `yaml:"direct"`
+		Extra  fields       `yaml:",inline"`
+	}
+	var policy struct {
+		AllowIP []string     `yaml:"allowIP"`
+		Hosts   []hostPolicy `yaml:"hosts"`
+		Default struct {
+			Match     string `yaml:"match"`
+			Target    string `yaml:"target"`
+			TCPTarget string `yaml:"tcpTarget"`
+			Extra     fields `yaml:",inline"`
+		} `yaml:"default"`
+		Websocket struct {
+			Client  clientPolicy   `yaml:"client"`
+			Clients []clientPolicy `yaml:"clients"`
+			Server  struct {
+				AllowIP        []string `yaml:"allowIP"`
+				TrustedProxies []string `yaml:"trustedProxies"`
+				Extra          fields   `yaml:",inline"`
+			} `yaml:"server"`
+			Extra fields `yaml:",inline"`
+		} `yaml:"websocket"`
+		Extra fields `yaml:",inline"`
+	}
+	if err := yaml.UnmarshalStrict(data, &policy); err != nil {
+		return errors.New("invalid router YAML: malformed or duplicate access-policy field")
+	}
+	checkCase := func(extra fields, path string, keys ...string) error {
+		for actual := range extra {
+			for _, key := range keys {
+				if strings.EqualFold(actual, key) {
+					return fmt.Errorf("invalid router YAML: expected access-policy key %s%s (case-sensitive)", path, key)
+				}
+			}
+		}
+		return nil
+	}
+	if err := checkCase(policy.Extra, "", "allowIP", "hosts", "default", "websocket"); err != nil {
+		return err
+	}
+	if err := checkCase(policy.Default.Extra, "default.", "match", "target", "tcpTarget"); err != nil {
+		return err
+	}
+	if err := checkCase(policy.Websocket.Extra, "websocket.", "server", "client", "clients"); err != nil {
+		return err
+	}
+	clients := append([]clientPolicy{policy.Websocket.Client}, policy.Websocket.Clients...)
+	for i, client := range clients {
+		path := "websocket.client."
+		if i > 0 {
+			path = fmt.Sprintf("websocket.clients[%d].", i-1)
+		}
+		if err := checkCase(client.Extra, path, "direct"); err != nil {
+			return err
+		}
+		if err := checkCase(client.Direct.Extra, path+"direct.", "rules"); err != nil {
+			return err
+		}
+		for j, rule := range client.Direct.Rules {
+			if err := checkCase(rule.Extra, fmt.Sprintf("%sdirect.rules[%d].", path, j), "allowIP"); err != nil {
+				return err
+			}
+		}
+	}
+	if err := checkCase(policy.Websocket.Server.Extra, "websocket.server.", "allowIP", "trustedProxies"); err != nil {
+		return err
+	}
+	for i, host := range policy.Hosts {
+		if err := checkCase(host.Extra, fmt.Sprintf("hosts[%d].", i), "name", "match", "target", "allowIP"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Empty lists remain an explicit opt-in to the existing unrestricted behavior.
+func (r *Router) validateACLs() error {
+	validateIPs := func(field string, values []string) error {
+		for i, value := range values {
+			value = strings.TrimSpace(value)
+			if _, _, err := net.ParseCIDR(value); err != nil && net.ParseIP(value) == nil {
+				return fmt.Errorf("%s[%d]: expected an IP address or CIDR", field, i)
+			}
+			values[i] = value
+		}
+		return nil
+	}
+	if err := validateIPs("allowIP", r.AllowIP); err != nil {
+		return err
+	}
+	if err := validateIPs("websocket.server.allowIP", r.Websocket.Server.AllowIP); err != nil {
+		return err
+	}
+	if err := validateIPs("websocket.server.trustedProxies", r.Websocket.Server.TrustedProxies); err != nil {
+		return err
+	}
+	clients := append([]WsClient{r.Websocket.Client}, r.Websocket.Clients...)
+	for i, client := range clients {
+		path := "websocket.client"
+		if i > 0 {
+			path = fmt.Sprintf("websocket.clients[%d]", i-1)
+		}
+		for j, rule := range client.Direct.Rules {
+			if err := validateIPs(fmt.Sprintf("%s.direct.rules[%d].allowIP", path, j), rule.AllowIP); err != nil {
+				return err
+			}
+		}
+	}
+	validMatch := func(match string) bool {
+		return match == "" || match == "equal" || match == "contain"
+	}
+	validTarget := func(target string) bool {
+		switch target {
+		case "", "auto", "local", "remote", "deny", "localport":
+			return true
+		}
+		return false
+	}
+	if !validMatch(r.Default.Match) {
+		return errors.New("default.match: unsupported matching mode")
+	}
+	if !validTarget(r.Default.Target) || !validTarget(r.Default.TCPTarget) {
+		return errors.New("default.target or default.tcpTarget: unsupported routing policy")
+	}
+	for i, host := range r.Hosts {
+		if err := validateIPs(fmt.Sprintf("hosts[%d].allowIP", i), host.AllowIP); err != nil {
+			return err
+		}
+		if !validMatch(host.Match) || !validTarget(host.Target) {
+			return fmt.Errorf("hosts[%d].match or .target: unsupported matching mode or routing policy", i)
+		}
+	}
+	return nil
 }
 
 // 获取文件路径

@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/keminar/anyproxy/config"
 )
 
 // wsaeAddrInUse is WSAEADDRINUSE — a local source port in the egress band is
@@ -38,6 +40,11 @@ func nextEgressPort() uint16 {
 // exhausted it falls back to an ordinary unbound dial (that connection may loop,
 // but the engine's per-destination rate limiter caps the damage).
 func tunDial(network, addr string, timeout time.Duration) (net.Conn, error) {
+	// 引擎没跑时, WinDivert 根本不会按 egress 段放行/捕获任何包, 钉死本地源端口毫无意义——
+	// 只会白白收窄可用源端口, 甚至被目标侧按源端口做访问控制的设备/防火墙直接 RST 拒绝。
+	if !config.TUNWinEngineActive {
+		return net.DialTimeout(network, addr, timeout)
+	}
 	const tries = 16
 	var lastErr error
 	for i := 0; i < tries; i++ {

@@ -195,7 +195,7 @@ func TestHandshakeFromOfferTwoPhase(t *testing.T) {
 		t.Fatal("an error reported in the second stage must fail the handshake")
 	}
 
-	// 残缺的 offer 一律拒绝。
+	// 残缺的 offer 一律拒绝；不要求 broker 声明端点证明能力。
 	for _, bad := range []DirectOffer{
 		{Err: "no subscriber online"},
 		{EndpointOnly: true},

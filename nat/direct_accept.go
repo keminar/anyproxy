@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/keminar/anyproxy/utils/conf"
 	"github.com/keminar/anyproxy/utils/trace"
 	quic "github.com/quic-go/quic-go"
 )
@@ -93,9 +94,9 @@ func (d *directPeer) reapAccept() {
 // 打洞那几个包是最关键的一步: IPv6 没有 NAT, 但家用路由器默认对 IPv6 开有状态防火墙、
 // 丢弃主动入站。本机先朝对端发包, 才会在自己这侧留下允许对端回包的状态, 对方的
 // QUIC Initial 才进得来。包体内容无意义, 对端会当作无法解析的报文丢弃。
-func (d *directPeer) onPunch(msg *Message) {
+func (d *directPeer) onPunch(c *Client, msg *Message) {
 	reply := func(r DirectReady) {
-		if err := d.send(METHOD_DIRECT_READY, msg.ID, r); err != nil {
+		if err := sendDirect(c, METHOD_DIRECT_READY, msg.ID, r); err != nil {
 			d.logf("reply ready failed: %v", err)
 		}
 	}
@@ -106,24 +107,45 @@ func (d *directPeer) onPunch(msg *Message) {
 		return
 	}
 	peerCands := mergeCandidates(p.PeerAddrs, p.PeerAddr)
+	lanOnly := len(p.LAN) != 0
+	if lanOnly {
+		if p.Relay || msg.ID == 0 || len(peerCands) != 0 {
+			reply(DirectReady{Err: "invalid LAN punch"})
+			return
+		}
+		peerCands = p.LAN
+	}
 	if p.Token == "" || len(peerCands) == 0 {
 		reply(DirectReady{Err: "incomplete punch"})
 		return
 	}
-	// VPS 中继腿: 本机已为该 token 开好中继绑定(onRelayOpen), 这条 d_punch 是 B 转来的
-	// 某条腿(A 或 C, 由 p.Email 标明)的候选, 让 VPS 朝它打洞。VPS 不接受 QUIC 监听、不回
-	// d_ready(B 已从 relay-open 拿到 E), 只登记这条腿。见 direct_relay.go。
-	if p.Relay && d.cfg.Direct.Relay && d.hasRelay(p.Token) {
-		d.registerRelayLeg(p.Token, p.Email, peerCands)
+	// The legacy broker sends VPS leg registrations without a request ID:
+	// they never expect d_ready. A target handoff always has an ID, even
+	// when the target also serves as a VPS for other connections.
+	if msg.ID == 0 {
+		if p.Relay && d.cfg.Direct.Relay && d.hasRelay(p.Token) {
+			d.registerRelayLeg(p.Token, p.Email, peerCands)
+		}
+		return
+	}
+	if p.Email == "" || c == nil || c != d.client() || c.isClosed() {
+		reply(DirectReady{Err: "missing authenticated broker handoff for QUIC UUID proof"})
 		return
 	}
 	if !d.cfg.Direct.Accept {
 		reply(DirectReady{Err: "direct.accept is not enabled on this peer"})
 		return
 	}
+	// Reject unlisted senders before starting the listener. This is only a
+	// precheck: the auth stream must still prove the current local credential.
+	uuid, ok := d.receiveFor(c).Lookup(p.Email)
+	if !ok || !conf.IsValidUUID(uuid) {
+		reply(DirectReady{Err: "initiator is not authorized by receive.allow"})
+		return
+	}
 	// 打洞包加密准备: 密钥从 token 派生(见 deriveDirectSessionKeys), 不依赖 uuid/receive.allow。
 	if errMsg := d.prepareDirectCrypto(p.Token, p.Encrypt, false); errMsg != "" {
-		d.logf("punch from email %s: %s", p.Email, errMsg)
+		d.debugf("punch from email %s: %s", p.Email, errMsg)
 		reply(DirectReady{Err: errMsg})
 		return
 	}
@@ -132,22 +154,26 @@ func (d *directPeer) onPunch(msg *Message) {
 		reply(DirectReady{Err: fmt.Sprintf("cannot start quic listener: %v", err)})
 		return
 	}
-	// 当场收集自己的候选: 外网地址与端口都可能已经变了, 不能用缓存。
-	myCands, err := d.gatherCandidates()
-	if err != nil {
-		reply(DirectReady{Err: fmt.Sprintf("cannot determine my own endpoints: %v", err)})
-		return
+	var myCands []directCandidate
+	if lanOnly {
+		myCands = d.lanCandidates()
+		if len(myCands) == 0 {
+			reply(DirectReady{Err: "no configured LAN endpoint"})
+			return
+		}
+	} else {
+		// 当场收集自己的候选: 外网地址与端口都可能已经变了, 不能用缓存。
+		var err error
+		myCands, err = d.gatherCandidates()
+		if err != nil {
+			reply(DirectReady{Err: fmt.Sprintf("cannot determine my own endpoints: %v", err)})
+			return
+		}
+		d.setMyCandidates(myCands)
 	}
-	d.setMyCandidates(myCands)
 	d.touchAccept()
 
-	// 中继连接经不可信 VPS 盲转发, 光有 token 不够: 登记时标为 relay 并记下 B 认证过的发起方
-	// email, 进数据面前还要在 e2e QUIC 流里做一次 uuid 挑战-应答(见 direct_relay_auth.go)。
-	if p.Relay {
-		d.tokens.putRelay(p.Token, p.Tag, p.Email)
-	} else {
-		d.tokens.put(p.Token, p.Tag)
-	}
+	d.tokens.putEntry(p.Token, directTokenEntry{tag: p.Tag, email: p.Email, client: c})
 	// 朝对端的**所有**候选各连发几个打洞包, 不等回执: C 这侧不需要知道哪条更快(择优是
 	// A 做的), 只需要把每条路上的返回通道开出来。等回执会白白拖住 ready, 让 A 多等近一秒。
 	//
@@ -169,7 +195,7 @@ func (d *directPeer) onPunch(msg *Message) {
 		// 先朝 E 打出第一个包, 包确实发出去了才发 nudge(回调保证顺序, 不是靠调度赌)。
 		d.punchOnlyThen(p.Token, peerCands, func() {
 			if err := d.sendRelayNudge(p.Token); err != nil {
-				d.logf("relay: send nudge for token %s failed: %v", shortToken(p.Token), err)
+				d.debugf("relay: send nudge for token %s failed: %v", shortToken(p.Token), err)
 			}
 		})
 	case p.PunchFirst:
@@ -177,7 +203,7 @@ func (d *directPeer) onPunch(msg *Message) {
 	default:
 		d.punchOnly(p.Token, peerCands)
 	}
-	d.logf("my candidates %v, punching toward %v for tag %q, encrypt=%v, peerPunchFirst=%v, relay=%v", myCands, peerCands, p.Tag, p.Encrypt, p.PunchFirst, p.Relay)
+	d.debugf("my candidates %v, punching toward %v for tag %q, encrypt=%v, peerPunchFirst=%v, relay=%v", myCands, peerCands, p.Tag, p.Encrypt, p.PunchFirst, p.Relay)
 	reply(DirectReady{Candidates: myCands, Endpoint: firstAddr(myCands), Fingerprint: d.fingerprint})
 }
 
@@ -257,10 +283,10 @@ func (d *directPeer) sendRelayNudge(token string) error {
 		for _, gap := range directRelayNudgeGaps {
 			time.Sleep(gap)
 			if e := nudge(); e != nil {
-				d.logf("relay: resend nudge for token %s failed: %v", shortToken(token), e)
+				d.debugf("relay: resend nudge for token %s failed: %v", shortToken(token), e)
 				return
 			}
-			d.logf("relay: resent nudge for token %s", shortToken(token))
+			d.debugf("relay: resent nudge for token %s", shortToken(token))
 		}
 	}()
 	return err
@@ -287,11 +313,9 @@ func (d *directPeer) serveConn(conn *quic.Conn) {
 		d.touchAccept()
 	}()
 	remote := conn.RemoteAddr()
-	d.logf("quic connection from %s", remote)
-	// 鉴权按**连接**做一次, 不是每条 stream 一次: 连接本身已由 TLS + 指纹固定绑定,
-	// 首条 stream 出示有效凭证后, 这条连接上的后续 stream 与 datagram 都放行。
-	// datagram 没法逐包做握手, 逐 stream 鉴权也会给每条入口连接多加一趟信令往返。
-	// 凭证只回答"这个对端准不准进来", 具体能到达哪个目标仍由 forward 白名单逐条把关。
+	d.debugf("quic connection from %s", remote)
+	// The auth stream binds the peer identity. All connections recheck
+	// the target's local roster at each new application stream / UDP association.
 	dc := &directConn{peer: d, conn: conn}
 	defer dc.closeUDPSessions()
 	go dc.receiveDatagrams()
@@ -299,7 +323,7 @@ func (d *directPeer) serveConn(conn *quic.Conn) {
 	for {
 		stream, err := conn.AcceptStream(context.Background())
 		if err != nil {
-			d.logf("quic connection %s closed: %v", remote, err)
+			d.debugf("quic connection %s closed: %v", remote, err)
 			return
 		}
 		go dc.serveStream(stream)
@@ -322,36 +346,50 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	remote := dc.conn.RemoteAddr()
 
 	// 首部要有超时: 连上来却不发首部的对端会一直占着一条 stream。
-	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = stream.SetReadDeadline(time.Now().Add(relayAuthWait))
 	head, err := readStreamHead(stream)
 	if err != nil {
-		d.logf("stream from %s: bad head: %v", remote, err)
+		d.debugf("stream from %s: bad head: %v", remote, err)
 		return
 	}
 	_ = stream.SetReadDeadline(time.Time{})
 
+	if head.Kind == directStreamAuth {
+		_ = stream.SetWriteDeadline(time.Now().Add(2 * relayAuthWait))
+	}
 	if err := dc.authorize(stream, head); err != nil {
-		d.logf("stream from %s: rejected (%v)", remote, err)
+		d.debugf("stream from %s: rejected (%v)", remote, err)
 		return
 	}
 	if head.Kind == directStreamAuth {
-		// 纯鉴权流: 只认证连接, 不落地。回一个字节让对端确认认证已完成 —— 对端要等到
+		// 纯鉴权流: 只认证连接, 不落地。回认证及流就绪确认 —— 对端要等到
 		// 这个确认才敢发 datagram, 否则会被当作未认证丢掉。
 		if _, err := stream.Write([]byte{directAuthACK, directCapReadyACK}); err != nil {
-			d.logf("auth ack to %s failed: %v", remote, err)
+			d.debugf("auth ack to %s failed: %v", remote, err)
 		}
+		return
+	}
+	// Keep the connection scoped to the tag and operation class authorized at setup.
+	isFile := head.Kind == directStreamFile || head.Kind == directStreamPull
+	if head.Tag != dc.tag || (isFile != (head.Tag == directFileTag)) || (!isFile && (head.Kind != directStreamData || !head.Ready)) {
+		rejectDirectFlow(stream, head, "stream does not match the authorized tag, operation, or protocol")
+		return
+	}
+	cfg, sender, err := dc.currentSender()
+	if err != nil {
+		rejectDirectFlow(stream, head, err.Error())
 		return
 	}
 	if head.Kind == directStreamFile {
 		// 文件流不落到任何 TCP 目标, 由 anyproxy 自己写盘(见 nat/file.go)。收不收、
 		// 写到哪, 由 client.receive 决定, 与 forward 白名单无关。
-		dc.recvFile(stream, remote.String())
+		dc.recvFile(stream, remote.String(), cfg, sender)
 		return
 	}
 	if head.Kind == directStreamPull {
 		// 取件流: 方向反过来, 由本机把 receive.dir 下的文件推给对端(见 nat/file_pull.go)。
 		// 准不准取同样只看 client.receive, 与 forward 白名单无关。
-		dc.servePullStream(stream, remote.String())
+		dc.servePullStream(stream, remote.String(), cfg, sender)
 		return
 	}
 	// 复用 websocket 转发那套白名单: 未在 client.forward 里映射的 tag 一律拒绝,
@@ -359,8 +397,8 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	target, ok := d.forward[head.Tag]
 	if !ok {
 		reason := fmt.Sprintf("no forward target for tag %q", head.Tag)
-		d.logf("stream from %s: %s, rejected", remote, reason)
-		rejectDataStream(stream, head, reason)
+		d.debugf("stream from %s: %s, rejected", remote, reason)
+		rejectDirectFlow(stream, head, reason)
 		return
 	}
 
@@ -369,37 +407,37 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	targetConn, err := bypassDial("tcp", target, 5*time.Second)
 	if err != nil {
 		reason := fmt.Sprintf("dial %s failed: %v", target, err)
-		d.logf("stream from %s: %s", remote, reason)
-		rejectDataStream(stream, head, reason)
+		d.debugf("stream from %s: %s", remote, reason)
+		rejectDirectFlow(stream, head, reason)
 		return
 	}
 	defer targetConn.Close()
-	if head.Ready {
-		if _, err := stream.Write([]byte{directAuthACK}); err != nil {
-			d.logf("data ready ack to %s failed: %v", remote, err)
-			return
-		}
+	if _, err := stream.Write([]byte{directAuthACK}); err != nil {
+		d.debugf("data ready ack to %s failed: %v", remote, err)
+		return
 	}
-	log.Println(trace.ID(id), fmt.Sprintf("nat direct accept %s -> %s (tag %q)", remote, target, head.Tag))
+	log.Println(trace.ID(id), "nat direct accept")
 
 	up, down := directCopy(stream, targetConn)
 	dur := time.Since(start)
-	log.Println(trace.ID(id), fmt.Sprintf("nat direct accept closed %s up=%d(%s) down=%d(%s) dur=%s",
-		remote, up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
+	log.Println(trace.ID(id), fmt.Sprintf("nat direct accept closed up=%d(%s) down=%d(%s) dur=%s",
+		up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
 }
 
-// rejectDataStream 告诉 A 这条数据流为什么被拒绝: 配置问题(tag 没映射、落地目标拨不通)
-// 不是连接坏了, 用专门的 directRejectACK 加原因帧, 让 A 不会把它当成 session 损坏去重建
-// (见 direct_entry.go 的 openDataStream/openStream)。老版本对端(head.Ready 为 false, 没有
-// ready ACK 能力)不等这个字节, 写不写它都无所谓, 关流时一并丢弃。
-func rejectDataStream(stream *quic.Stream, head directStreamHead, reason string) {
-	if !head.Ready {
-		return
+// rejectDirectFlow reports a flow-local denial without closing sibling streams.
+func rejectDirectFlow(stream *quic.Stream, head directStreamHead, reason string) {
+	switch head.Kind {
+	case directStreamData:
+		if head.Ready {
+			if _, err := stream.Write([]byte{directRejectACK}); err == nil {
+				_ = writeFrame(stream, directStreamReject{Reason: reason})
+			}
+		}
+	case directStreamFile:
+		_ = writeFrame(stream, fileReply{Err: reason})
+	case directStreamPull:
+		_ = writeFrame(stream, filePullResp{Err: reason})
 	}
-	if _, err := stream.Write([]byte{directRejectACK}); err != nil {
-		return
-	}
-	_ = writeFrame(stream, directStreamReject{Reason: reason})
 }
 
 // directQUICConfig 两侧共用的 QUIC 参数。

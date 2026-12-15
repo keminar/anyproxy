@@ -1,6 +1,8 @@
 package conf
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -278,5 +280,33 @@ func TestNewUUIDLooksLikeUUID(t *testing.T) {
 	}
 	if id == id2 {
 		t.Fatal("two generated uuids must not collide in practice")
+	}
+}
+
+func TestUUIDLogsOmitStateContents(t *testing.T) {
+	var out bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&out)
+	defer log.SetOutput(previous)
+
+	config := filepath.Join(t.TempDir(), "router.yaml")
+	const invalid = "private-invalid-state"
+	if err := os.WriteFile(clientUUIDStateFile(config), []byte(invalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := loadOrCreateUUID(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "legacy.yaml")
+	if err := os.WriteFile(legacyUUIDStateFile(other), []byte(id), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if migrated, err := loadOrCreateUUID(other); err != nil || migrated != id {
+		t.Fatal("migration did not preserve identity")
+	}
+	log.SetOutput(previous)
+	if strings.Contains(out.String(), invalid) || strings.Contains(out.String(), id) {
+		t.Fatal("UUID state contents leaked into logs")
 	}
 }

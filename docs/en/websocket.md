@@ -1,5 +1,7 @@
 # websocket intranet penetration
 
+**Log privacy:** `-debug` can expose peer accounts and network addresses. Restrict access and redact logs before sharing. Protect UUID files and `receive.allow` as credentials. Rotate credentials previously exposed through logs and update authorized peers.
+
 anyproxy ships a websocket long-connection based intranet penetration: the **intranet side actively dials back to the public side**, after which the public side sends traffic to the intranet over websocket. It fits scenarios where the intranet sits behind NAT with no public IP (remotely accessing a home/office machine, exposing intranet services).
 
 The code lives in the [nat/](../nat/) package; configuration is under the `websocket` section of `router.yaml` ([utils/conf/router.go](../utils/conf/router.go)).
@@ -132,6 +134,19 @@ The code is in [nat/direct.go](../nat/direct.go), [direct_entry.go](../nat/direc
 
 **A punch packet is not a connection**: PUNCH/PONG are custom cleartext (or, see encryption below) UDP packets that quic-go cannot recognize, so they are handed to `drainNonQUIC` for separate handling and are unrelated to the QUIC protocol; they only open holes in the local NAT/firewall and, incidentally, measure RTT with a single round trip. The real connection is the subsequent independent QUIC/TLS 1.3 handshake (`dialQUIC`) with certificate fingerprint verification. **This handshake is always initiated by A (`tr.Dial`) and accepted passively by C (`ln.Accept`)** — it does not reverse regardless of who punched first or whether `-send` or `-recv` is used — C punching toward A (`punchOnly`) only pre-opens the hole on its own side for the QUIC Initial that A is about to send; C itself never actively dials out; when all punching fails, A falls back to concurrently racing real QUIC dials against all candidates (see below), but the initiator is still A.
 
+**Authentication and upgrade:** A new target, whether reached via direct QUIC or through a blind VPS, requires the initiator’s email and UUID in the target’s `websocket.client.receive.allow` (no `receive.dir` needed for TCP/UDP). The broker uses normal WebSocket login. A standalone broker does not check an organization, device roster, or database; an embedding broker can install `nat.PeerAdmission` for a separate check when setting up a new connection. The new target verifies a TLS-bound UUID proof, then rechecks its current `receive.allow` for each new TCP stream, UDP association, or file stream. Existing flows keep running, and permitted new flows can reuse the connection. Resident WebSocket file/WOL requests also use the current target policy on each open (WOL still requires `wol: true`).
+
+**QUIC compatibility (direct and via a blind VPS):**
+
+| Initiator | Target | Result |
+|---|---|---|
+| Old | Old | Existing legacy QUIC behavior, even through the new broker (subject to its optional identity policy). |
+| Old | New | Rejected. A new target accepts only the proof ALPN, never token-only access. |
+| New | Old | Rejected. A new initiator offers only the proof ALPN; it neither retries legacy QUIC nor sends its UUID to an old target. |
+| New | New | Works with `direct.accept`, valid target-local `receive.allow`, and successful proof. The UUID itself is never transmitted, even inside TLS or for file transfer. |
+
+The existing `d_request` / `d_punch` / `d_ready` / `d_offer` wire format is unchanged. An older broker can serve new endpoints if it already puts the authenticated source email into `d_punch` and supports the requested route. A broker that omits that email is refused by a new target. The blind VPS only forwards packets and does not negotiate the QUIC proof. Upgrade both QUIC endpoints on a route together; there is no automatic fallback to WebSocket relay. Explicit `via: relay` (WebSocket TCP) still requires support from both endpoints and the broker and verifies the UUID at the target; the separate file commands’ `-via relay` mode is unchanged. Remove the obsolete `direct.managed` YAML key; it is ignored and cannot change admission.
+
 Configuration:
 
 ```yaml
@@ -147,6 +162,10 @@ websocket:
     forward:                         # reuse the same whitelist: unmapped tags are rejected
       - tag: rdp
         target: 192.168.1.10:3389
+    receive:
+      allow:
+        - email: office
+          uuid: "<initiator UUID>"
 
 # A (the initiator, the entry is on its own machine)
 websocket:
@@ -157,7 +176,7 @@ websocket:
     email: office
     direct:
       rules:
-        - listen: "both://:13389"    # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp:///both://
+        - listen: "both://127.0.0.1:13389"    # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp:///both://
           forward:
             email: home              # connect directly to the subscriber with this email
             tag: rdp                 # which rule in the other side's forward[] (whitelist index), not the intranet target port; rejected if the other side didn't configure this tag
@@ -178,7 +197,9 @@ Failure to probe any one path just means one fewer candidate and does not affect
 
 **Local interface addresses (IPs on NICs) are not auto-collected by default**. Such candidates only help "two machines on the same subnet", while the scenarios here are mostly cross-network — the two machines sit in different networks, separated by CGNAT or true public Internet. The reason for not auto-scanning is that a machine often has multiple NICs (physical NIC, container bridge, VPN virtual NIC, etc.), and most enumerated addresses are meaningless to the peer, only consuming slots in the server's candidate cap (see below) and interfering with troubleshooting. If the user explicitly knows which LAN segment the two machines actually share, they can use `websocket.client.direct.lanAddrs` to manually add that segment's local IP as a candidate, participating in punching/QUIC dial racing — only fill the IP, not the port (the port changes over the connection's lifetime and would be void if filled); an unreachable address times out and silently loses like other candidates, with no side effects.
 
-**Priorities only matter once multiple paths connect**, by measured RTT plus an address-type bias (effectively subtracting a bit of RTT, making it easier to win):
+**When both peers configure `lanAddrs`, direct connections also start a separate LAN attempt.** They exchange LAN addresses with the current QUIC port without waiting for public reflection or port mapping, while the regular direct attempt runs in parallel. The first attempt to complete the QUIC handshake and peer authentication wins. If LAN is unreachable, the target does not configure LAN addresses, or the broker or target is older, the regular direct attempt still works as before. This optimization does not apply to `via` relays.
+
+**Within the regular direct attempt**, if multiple candidates answer the punch probes, they are ranked by measured RTT plus an address-type bias (effectively subtracting a bit of RTT, making it easier to win):
 
 | Address type | Bias | Meaning |
 |---|---|---|
@@ -228,7 +249,7 @@ The PUNCH/PONG/WHOAMI/SEEN punch control packets are a cleartext ASCII protocol,
 
 `client.direct.encrypt: true` adds a layer of AES-256-GCM to the punch control packets sent by the local machine as the punch initiator (A): the **key is derived from this session's one-time `token`** (generated by A, sent to the peer via server B's signaling, so both sides have it), deriving bidirectional keys per role, each packet using an independent random nonce (no incrementing counter, to fit the unordered concurrent UDP punch scenario).
 
-**Why token rather than uuid, and therefore no identity configuration needed**: the **sole purpose of this encryption is anti-DPI** (erasing the cleartext signature), **not authentication** (authentication is elsewhere). The key only needs to be "held by both sides, and invisible to the operator DPI middlebox" — `token` fits exactly (it is only transmitted inside the TLS-protected signaling, which DPI cannot see on the punch path). So `direct.encrypt` is a **pure toggle**: on and usable, **no `uuid` / `receive.allow` needed**. (B can see the token and theoretically decrypt punch packets, but punch packets only carry `verb+nonce`, no secret — it guards against the operator, not B.)
+**Why punch encryption uses the token instead of the UUID**: the **sole purpose of this encryption is anti-DPI** (erasing the cleartext signature), **not authentication** (authentication is elsewhere). The key only needs to be "held by both sides, and invisible to the operator DPI middlebox" — `token` fits exactly (it is only transmitted inside the TLS-protected signaling, which DPI cannot see on the punch path). So `direct.encrypt` is a **pure toggle**: on and usable, **does not change the QUIC UUID proof requirement**. (B can see the token and theoretically decrypt punch packets, but punch packets only carry `verb+nonce`, no secret — it guards against the operator, not B.)
 
 **Per-client one-time toggle, not per `direct.rules[]` rule**: applies simultaneously to `direct.rules[]` port forwarding and `-send`/`-recv` file transfer.
 
@@ -240,10 +261,28 @@ websocket:
     direct:
       encrypt: true   # pure toggle, no uuid/receive.allow needed; applies to rules[] and -send/-recv simultaneously; both ends must match
       rules:
-        - listen: "both://:13389"
+        - listen: "both://127.0.0.1:13389"
           forward:
             email: home
             tag: rdp
+```
+
+### WebSocket TCP relay (`via: relay`)
+
+Set the exact, case-sensitive value `via: relay` on a local `direct.rules[]` entry to carry TCP over both subscribers' existing WebSocket connections to the same broker. Use `tcp://` or omit the prefix; `udp://` and `both://` are rejected. This route does not use QUIC or fall back to UDP. Omit `via` for direct QUIC, or set it to the VPS subscriber's email for the blind relay described below.
+
+The destination still needs `direct.accept: true`, a relay-enabled `forward` rule for the tag, and the source subscriber's email and UUID in `receive.allow` for the target's proof check before it dials. Unlike the blind VPS relay, the broker carries the TCP payload. This setting does not change the native file commands' separate `-via relay` mode.
+
+```yaml
+websocket:
+  client:
+    direct:
+      rules:
+        - listen: "127.0.0.1:12222"
+          forward:
+            email: home@example.com
+            tag: ssh
+          via: relay
 ```
 
 ### Blind forwarding relay via VPS (`via` / `direct.relay`)
@@ -257,9 +296,9 @@ The key is that this VPS **needs no per A-C configuration** (no `forward`/`direc
    └───────────▶  VPS dedicated relay socket  ◀──────────┘    data does not pass through B; B only exchanges addresses/fingerprints
 ```
 
-- **Signaling almost fully reuses the direct set**: `d_request` adds `via`, `d_punch` adds a relay-leg marker, `d_offer`/`d_ready`/`d_punching` are used as-is, only a new `d_relay_open` is added (B→VPS to open a socket and probe E).
+- **Signaling almost fully reuses the direct set**: `d_request` adds `via`, `d_punch` adds a relay-leg marker, `d_offer`/`d_ready`/`d_punching` are used as-is, `d_relay_open` opens the VPS socket, and `d_punch` is used both for target handoff and for registering VPS legs.
 - **Both legs are "resident→cloud" punching**: A and C both punch first, the VPS waits for their respective nudges before punching back (reusing the `direct.punchFirst` ordering mechanism). If either leg fails to punch, the whole relay fails, with no further fallback.
-- **Authentication is end-to-end between A↔C, bypassing the untrusted VPS**: A uses C's certificate fingerprint to fix-verify the peer is the real C; C does a one-time **uuid challenge-response** on the first stream of the e2e QUIC (sends a random nonce, A replies `HMAC(uuid, nonce ‖ C's certificate fingerprint)`), verified against A's uuid in its own `receive.allow` — **the uuid never goes on the network**, bound to C's fingerprint to prevent VPS-layer replay. So C must configure A's uuid in `receive.allow` (reusing the same list as file transfer).
+- **End-to-end authentication**: A pins C’s certificate fingerprint. C verifies A with the mandatory QUIC UUID proof (`HMAC-SHA256(UUID, nonce || TLS exporter)`), against A’s entry in C’s `receive.allow`. Neither B nor the blind VPS sees the raw UUID.
 - **`direct.encrypt` is unrelated to the relay**: the relay's security does not depend on it; it only anti-DPIs the two legs' punch packets.
 - **Session reuse includes the full entry/route identity**: A keys reusable QUIC sessions by `listen + target email + forward.tag + via`; different local entries, direct versus relayed paths, and different relay VPSes cannot accidentally reuse one another's session. Isolating `listen` also prevents two UDP rules for the same target port from overwriting each other's return entry.
 
@@ -306,7 +345,7 @@ websocket:
     direct:
       punchFirst: true
       rules:
-        - listen: "both://:13389"     # mstsc connects here
+        - listen: "both://127.0.0.1:13389"     # mstsc connects here
           forward:
             email: home                # final target C
             tag: rdp
@@ -363,9 +402,9 @@ websocket:
 
 To give read but not write, use `readonly: true` — `dir` becomes out-only, others' `-send` get an explicit rejection, `-recv` works as usual. This is for "exposing a set of files for several machines to come fetch on their own" (install packages, backups, release artifacts): that scenario doesn't need the peer to write anyway, while `allow` grants read and write together once filled. Rejection happens at the protocol layer, not dependent on filesystem permissions — whether the directory is read-only at the OS level is none of anyproxy's business or assumption.
 
-The `email` in `allow` is only a note/lookup aid — marking whose machine this `uuid` belongs to; the server (B) never verifies it, and anyone with a valid account password can fill someone else's address in their own `client.email` (`email` is "for locating users, not for authentication" by design, see "Configuration fields"). The real credential is `uuid`: the peer must carry a `websocket.client.uuid` identical to the one configured here to pass verification (exact comparison on the direct path, decryption capability on the relay path, see below).
+The `email` in `allow` is only a note/lookup aid — marking whose machine this `uuid` belongs to; the server (B) never verifies it, and anyone with a valid account password can fill someone else's address in their own `client.email` (`email` is "for locating users, not for authentication" by design, see "Configuration fields"). The real credential is `uuid`: the peer must carry a `websocket.client.uuid` identical to the one configured here to pass verification (challenge-response proof on the QUIC path, decryption capability on the relay path, see below).
 
-The sender's `websocket.client.uuid` cannot be configured manually (there is no such field in the config file): a random value is auto-generated at startup, persisted to a **hidden file** with the same directory and name as the config file (`router.yaml` → `.router.uuid`, `office.yaml` → `.office.uuid`; on Windows it also gets the hidden attribute. After generation it is printed in the startup log for easy copying), and does not change on restart. It is state maintained by the program itself rather than configuration, so it is not placed prominently alongside `router.yaml` — when copying the config, don't take it along by hand, because two machines sharing one uuid means one identity. An old-version `router.uuid` (without the dot) is auto-renamed to `.router.uuid` on next startup, with the uuid value unchanged, so the peer's `receive.allow` needs no change. Copy this value once from the sender's startup log and fill it into the receiver's `allow[].uuid` here.
+The sender's `websocket.client.uuid` cannot be configured manually (there is no such field in the config file): a random value is auto-generated at startup, persisted to a **hidden file** with the same directory and name as the config file (`router.yaml` → `.router.uuid`, `office.yaml` → `.office.uuid`; on Windows it also gets the hidden attribute. The value is never logged; protect the state file as a credential), and does not change on restart. It is state maintained by the program itself rather than configuration, so it is not placed prominently alongside `router.yaml` — when copying the config, don't take it along by hand, because two machines sharing one uuid means one identity. An old-version `router.uuid` (without the dot) is auto-renamed to `.router.uuid` on next startup, with the uuid value unchanged, so the peer's `receive.allow` needs no change. Copy this value once securely from the sender's UUID state file and fill it into the receiver's `allow[].uuid` here.
 
 Identity is divided by **config file**, not by physical machine: multiple `client` blocks under the same config file (`websocket.clients[]`) share one uuid; but pointing `-c` at different config files (even in the same directory) generates independent uuids that are not shared — this is consistent with the premise that "one config file is itself one independent setting that can be copied elsewhere on its own", without guessing whether two configs describe the same physical machine.
 
@@ -419,8 +458,8 @@ anyproxy -send bigfile.zip -to home@example.com -via relay
 
 `receive.allow` is valid on both paths, but verified differently:
 
-- **`direct`**: the sender self-reports `(email, uuid)` in the QUIC stream header (already end-to-end encrypted, invisible to B), and the receiver looks up the expected uuid by email and compares character by character.
-- **`relay`**: the uuid is directly used as the derivation source for this transfer's encryption key — the receiver looks up the uuid by the sender's self-reported email and uses it to encrypt/decrypt the entire payload; the ability to decrypt + pass verification is itself proof of identity, requiring no separate declaration. This brings an extra benefit: **the relay path is now also end-to-end encrypted**, and B only forwards ciphertext throughout, so even the values of fields like email/uuid need not be secret.
+- **`direct`**: the broker supplies the initiator’s email to the target. The initiator proves it knows the UUID on a dedicated QUIC authentication stream using a fresh challenge and the TLS exporter. No raw UUID is sent, including inside TLS. Each file stream rechecks the current target allow entry.
+- **`relay`**: the uuid is directly used as the derivation source for this transfer's encryption key — the receiver looks up the uuid by the broker-supplied sender email and uses the UUID to encrypt/decrypt the entire payload; the ability to decrypt + pass verification is itself proof of identity, requiring no separate declaration. This brings an extra benefit: **the relay path is now also end-to-end encrypted**, and B only forwards ciphertext throughout, so even the values of fields like email/uuid need not be secret.
 
 Which to choose: both paths are now end-to-end encrypted; the main factor is whether punching works — if it works, use `direct` (lower latency, no bandwidth on B); if punching fails, or both networks are known to be unpunchable (e.g. two machines in the same operator's large intranet can't see each other), use `relay`, at the cost of throughput limited by B's bandwidth.
 
@@ -430,7 +469,7 @@ Which to choose: both paths are now end-to-end encrypted; the main factor is whe
 anyproxy -send bigfile.zip -to home@example.com -via relay@example.com
 ```
 
-`-via` has only two reserved keywords `direct`/`relay`; any other value is treated as a VPS's email — normal emails all carry `@`, so they won't literally collide with those two words. The punch target switches from the peer to the VPS's relay endpoint, QUIC/TLS remains end-to-end between the two subscribers, and the VPS only blindly forwards opaque packets (no content visible) — **not** the `-via relay` path that forwards through B, only "who to punch toward" is switched to the VPS. `receive.allow` needs one more verification: the receiver does a uuid challenge-response against the sender on the e2e QUIC stream header (nonce bound to the certificate fingerprint to prevent relay-layer replay), still against the same `receive.allow`, no extra config. Fits scenarios where both are behind restricted CGNAT and can't punch directly to each other, but each can reach that VPS.
+`-via` has only two reserved keywords `direct`/`relay`; any other value is treated as a VPS's email — normal emails all carry `@`, so they won't literally collide with those two words. The punch target switches from the peer to the VPS's relay endpoint, QUIC/TLS remains end-to-end between the two subscribers, and the VPS only blindly forwards opaque packets (no content visible) — **not** the `-via relay` path that forwards through B, only "who to punch toward" is switched to the VPS. The endpoints use the same mandatory QUIC UUID proof as the direct path. No separate allowlist is needed. Fits scenarios where both are behind restricted CGNAT and can't punch directly to each other, but each can reach that VPS.
 
 **Version requirement**: `-recv -via relay` (fetch via relay) requires **server B to also be upgraded to this version** — when B forwards a relay request it reassembles a message, and old B doesn't recognize the new "this is a fetch not a send" marker, drops it, and C then treats it as receiving a file, finally returning an obscure error. The symptom is a clear failure (it won't silently transfer the wrong thing), but you need to know this part to understand it. `-recv -via direct` (fetch via punching) is unaffected: the data plane never passes through B, B only forwards addresses, not a single line needs changing.
 
@@ -640,7 +679,7 @@ Each account is **password or key, choose one** (if both are configured, key is 
 | `pass` | authentication password, **must match the server**; participates in token computation, missing it causes auth failure. Choose one with `key`. The server requires it to be at least 18 chars with both English letters and digits, but this strength check is only done on the server — the local machine doesn't judge, and a weak password is still used to initiate connection, so a new-version subscriber can still connect to an un-upgraded old server |
 | `key` | authentication private key (generated by `anyproxy -genkey`), choose one with `pass`, uses key if both configured; the corresponding public key is configured in the server's `users[].key` |
 | `email` | this subscriber's identity, used for server/peer location (HTTP path assistance, TCP path matches `server.forward.email` by it, file transfer `-to`/`receive.allow` look up by it). Non-empty, itself not part of authentication nor a security boundary |
-| `uuid` | the identity credential of this config, only used between the two sides of file transfer (`-send`), completely invisible to B. **Cannot be configured in the config file**: auto-generated at startup and persisted to a hidden file with the same directory and name as the config file (`router.yaml` → `.router.uuid`), unchanged on restart; `-c` pointing at different config files gives independent ones, not shared. Printed in the startup log after generation, copy to the peer and fill into its `receive.allow[].uuid`. See "File transfer" |
+| `uuid` | the identity credential of this config, used for end-to-end peer authentication and not sent to B. **Cannot be configured in the config file**: auto-generated at startup and persisted to a hidden file with the same directory and name as the config file (`router.yaml` → `.router.uuid`), unchanged on restart; `-c` pointing at different config files gives independent ones, not shared. Read the state file locally, transfer securely to the peer and fill into its `receive.allow[].uuid`. See "File transfer" |
 | `subscribe` | array of HTTP header subscription rules, each `{key, val}`; used by Path A |
 | `forward` | array of bare TCP forward target rules (Path B), each `{tag, target}`, see below |
 | `direct.accept` | when `true`, starts a QUIC listener and advertises the endpoint to the server, allowing other subscribers to connect to itself directly (Path C, see below); listener starts on demand, releases on idle, occupies no port normally |
@@ -653,7 +692,7 @@ Each account is **password or key, choose one** (if both are configured, key is 
 | `direct.relayPublic` | optional public relay address array. With bare IPs, each binding uses a random port advertised on every IP; with `IP:port` endpoints, fixed-port mode is used (for fixed DNAT, one pair per port). The two forms cannot be mixed; see "Blind forwarding relay via VPS" |
 | `direct.plainUdp` | overrides the command-line `-direct-plain-udp` default for this connection, tri-state: unset follows global value, explicit `true`/`false` only affects this one |
 | `direct.lanAddrs` | manually configure this machine's LAN/intranet IP array (no port), extra candidates participating in punching/QUIC dial racing, see "Multiple paths raced simultaneously, winner is whoever connects" above; no NIC auto-scan |
-| `receive` | config for receiving file transfer (direct or relay) `{dir, allow}`, each `allow` `{email, uuid}`; no `dir` means reject all, empty `allow` means accept from no one, see "File transfer" |
+| `receive` | local receive policy `{dir, allow}`; `allow` provides `{email, uuid}` for peer proof, and `dir` is required for file transfer but not peer TCP/UDP or WOL; empty `allow` denies all new peer flows, see "File transfer" |
 | `sendRecvOnly` | when `true`, force this config to only be used to give `-send`/`-recv` command-line credentials (including generating/persisting `uuid`); the resident process won't initiate a connection for it, even if `subscribe`/`forward`/`direct`/`receive` are configured, it still skips. **Usually no need to set it**: when all these are empty the resident process auto-judges there's nothing to connect to and skips, see the note below |
 | `direct` | nested block for all QUIC direct/relay config, see the `direct.*` rows above; corresponds to struct `DirectSettings` |
 
@@ -746,7 +785,8 @@ Each element is a complete independent `WsClient` (same struct as a single `webs
 
 | Field | Description |
 |------|-------------|
-| `listen` | local entry listening address, e.g. `:13389`; `:13389` binds `[::]` dual-stack, IPv4 clients also connect. May carry protocol prefix `tcp://`(default, optional)/`udp://`/`both://`, e.g. `both://:13389` — the two protocols take different carriers on QUIC (stream / datagram), see "TCP and UDP" below; `both://` is common for RDP |
+| `listen` | local entry listening address, e.g. `:13389`; `:13389` binds `[::]` dual-stack, IPv4 clients also connect. May carry protocol prefix `tcp://`(default, optional)/`udp://`/`both://`, e.g. `both://127.0.0.1:13389` — the two protocols take different carriers on QUIC (stream / datagram), see "TCP and UDP" below; `both://` is common for RDP |
+| `allowIP` | Optional source IP allowlist for TCP/UDP traffic to this `listen`, e.g. `["127.0.0.1", "::1", "192.168.1.0/24"]`. Accepts IPv4, IPv6 and CIDR. Omit it or use `[]` for no restriction. Non-loopback listeners without this list emit a warning. An invalid entry skips the listener rule and logs an error. This does not replace receiver authorization |
 | `forward.email` | connect directly to the subscriber with this email (i.e. C, must match another subscriber under this `server` connection) |
 | `forward.tag` | tells C which rule in its own `client.forward[]` to use, matched by `tag`; **not** the intranet target port to dial, nor the `listen` port above — it was never a port number at all, just a string selector (this field used to be called `forwardPort`, typed `uint16`, easily mistaken for a port; it has since been renamed to `tag`, typed `string`). Deliberately designed as a whitelist index: without it, A could make C forward to any intranet target C has configured just by `email`; with it, C only accepts tags listed in its own `forward`, and unlisted ones are rejected |
 | `via` | optional. Fill a public VPS's email (that VPS needs `direct.relay` on), then blindly forward to `email` (final target C) through it, rather than direct; empty = direct. Fits A, C both behind restricted CGNAT unable to punch to each other but each able to reach the VPS, see "Blind forwarding relay via VPS" |
@@ -813,7 +853,7 @@ Bottom line: **file transfer (`-send`/`-recv`) is end-to-end encrypted regardles
 - **Direct punch failure has no relay fallback**: A's entry connection is closed directly, log prints `nat direct entry ... failed: no path to <email>: <where each candidate stuck>`. This is by design, not a bug — direct and relay are two independent paths with no fallback for each other; to go through relay configure `server.forward`, don't expect `direct` failure to auto-roll-back.
 - **`-send` punch failure is the same: non-zero exit code, not a single byte transferred**: common cause is both behind strict NAT/CGNAT, all candidates (reflector v4/v6, port mapping, manually configured `direct.lanAddrs`) plus the QUIC dial-racing fallback after all punching died all failing — the terminal prints `send: direct connect to <email> failed, nothing was sent: ...`, with each candidate's failure reason.
 - **The receiving end didn't configure `receive.dir`**: the sender receives `peer does not accept files (websocket.client.receive.dir is not set)` and exits non-zero; this is not punch failure but an explicit peer rejection, check C's config not the network.
-- **`receive.allow` email is right but `uuid` was copied wrong**: direct reports `email %s is not in websocket.client.receive.allow, or its uuid does not match`; relay, since uuid is directly the encryption key, a mismatch fails at the decryption stage (the error won't say "uuid wrong", because at this step the relay path fundamentally can't distinguish "wrong key" from "data tampered", both must be uniformly rejected). Go to the sender's startup log to confirm what `websocket.client.uuid` actually is, and compare character by character with the receiver's `receive.allow[].uuid`.
+- **`receive.allow` email is right but `uuid` was copied wrong**: QUIC rejects the UUID proof; relay, since uuid is directly the encryption key, a mismatch fails at the decryption stage (the error won't say "uuid wrong", because at this step the relay path fundamentally can't distinguish "wrong key" from "data tampered", both must be uniformly rejected). Check the sender's UUID state file to confirm what `websocket.client.uuid` actually is, and compare character by character with the receiver's `receive.allow[].uuid`.
 - **`receive.allow` left empty**: the semantics now is "accept from no one", not the old "unrestricted" — with uuid missing there's no way to do identity comparison, nor derive a relay key, so there's no "unrestricted" option anymore; the peer must be explicitly configured.
 
 ## Examples

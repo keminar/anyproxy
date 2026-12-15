@@ -10,7 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
-	_ "net/http/pprof"
+	"net/http/pprof"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -71,7 +71,7 @@ func init() {
 	flag.StringVar(&gWebsocketListen, "ws-listen", "", "Websocket address and port to listen on")
 	flag.StringVar(&gMode, "mode", "", "Run mode: proxy (default) | tunnel | tun (build TUN NIC, needs admin/root) | bypass (bind physical NIC only, escape another process's TUN) | tcpcopy (forward every connection to tcpcopy.ip:port)")
 	flag.IntVar(&gDebug, "debug", 0, "debug mode (0, 1, 2, 3)")
-	flag.StringVar(&gPprof, "pprof", "", "pprof port, disable if empty")
+	flag.StringVar(&gPprof, "pprof", "", "pprof port or host:port (bare port binds to 127.0.0.1; disabled if empty)")
 	flag.BoolVar(&gVersion, "v", false, "Show build version")
 	flag.BoolVar(&gHelp, "h", false, "This usage message")
 	// geo 数据集离线提取(提取完即退出, 不启代理): 从全量 geoip.dat/geosite.dat 提取
@@ -106,6 +106,32 @@ func init() {
 
 	flag.BoolVar(&gCheck, "check", false, "Check system tuning (sysctl/ulimit) against recommendations and exit")
 	flag.BoolVar(&gCheckFix, "check-fix", false, "Apply recommended sysctl tuning (needs root) and exit")
+}
+
+func pprofListenAddr(value string) (string, error) {
+	host, port, err := net.SplitHostPort(tools.FillPort(value))
+	if err != nil {
+		return "", err
+	}
+	if port == "" {
+		return "", fmt.Errorf("missing port")
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+func newPprofMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	// net/http/pprof also registers on DefaultServeMux at import time;
+	// no listener in the application serves that mux.
+	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
+	mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+	return mux
 }
 
 func main() {
@@ -277,16 +303,17 @@ func main() {
 	// 加载 geoip/geosite 数据集(配了才加载, 供 hosts 的 geoip:/geosite: 匹配)
 	loadGeo()
 
-	// 调试模式
-	if len(gPprof) > 0 {
+	// Never expose diagnostics on the proxy or WebSocket mux.
+	if gPprof != "" {
+		addr, err := pprofListenAddr(gPprof)
+		if err != nil {
+			log.Fatalf("invalid -pprof listen address: %v", err)
+		}
+		mux := newPprofMux()
 		go func() {
-			gPprof = tools.FillPort(gPprof)
-			//浏览器访问: http://:5001/debug/pprof/
-			log.Println("Starting pprof debug server ...")
-			// 这里不要使用log.Fatal会在平滑重启时导致进程退出
-			// 因为http server现在没办法一次平滑重启，会报端口冲突，可以通过多次重试来启动pprof
+			log.Printf("Starting pprof debug server on %s", addr)
 			for i := 0; i < 10; i++ {
-				log.Println(http.ListenAndServe(gPprof, nil))
+				log.Println(http.ListenAndServe(addr, mux))
 				time.Sleep(10 * time.Second)
 			}
 		}()

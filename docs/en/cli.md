@@ -11,7 +11,7 @@ Use `./anyproxy -h` to view the full help. The table below lists all startup par
 | `-ws-listen` | websocket listen address:port (intranet penetration server) | `websocket.server.listen` | CLI > config |
 | `-daemon` | run as background daemon (fork child, parent exits) | — | — |
 | `-debug` | debug level `0/1/2/3`, higher = more verbose logs | — | — |
-| `-pprof` | pprof port, empty to disable; visit `http://<port>/debug/pprof/` in browser | — | — |
+| `-pprof` | Dedicated pprof listener, disabled when empty; `-pprof 5001` binds to `127.0.0.1:5001`, visit `http://127.0.0.1:5001/debug/pprof/` | — | — |
 | `-genconf` | generate an annotated config template then exit (for new machines without config / unsure of format): content trimmed by `-mode`, output path from `-c` (default **program dir** `conf/router.yaml`; `-` prints to stdout); **existing file not overwritten**, also creates the default log dir | — | — |
 | `-geo-extract` | extract categories from `.dat` into a small file then exit, with `-geo-in`/`-geo-cat`/`-geo-out` (see [geo.md](geo.md)) | — | — |
 | `-geo-in` / `-geo-cat` / `-geo-out` | geo-extract source `.dat` / categories (comma-separated) / output path | — | — |

@@ -1,5 +1,7 @@
 # websocket 内网穿透
 
+**日志隐私：** `-debug` 可能输出对端账号和网络地址，请限制访问并在分享前脱敏。UUID 文件和 `receive.allow` 均应按凭据保护。若旧日志已泄露 UUID，请轮换凭据并同步更新授权对端。
+
 anyproxy 内置一套基于 websocket 长连接的内网穿透：**内网侧主动回连公网侧**，之后公网侧把流量经 websocket 送进内网。适合内网在 NAT 后、没有公网 IP 的场景（远程访问家里/公司的机器、暴露内网服务）。
 
 代码在 [nat/](../nat/) 包；配置在 `router.yaml` 的 `websocket` 段（[utils/conf/router.go](../utils/conf/router.go)）。
@@ -138,6 +140,19 @@ websocket:
 
 **打洞包本身不是连接**：PUNCH/PONG 是自定义的明文（或见下文加密后的）UDP 包，quic-go 认不出来，会转给 `drainNonQUIC` 单独处理，跟 QUIC 协议无关；它只负责在本机 NAT/防火墙上开洞、顺带用一来一回量出 RTT。真正的连接是随后一次独立的 QUIC/TLS 1.3 握手（`dialQUIC`），带证书指纹校验。**这次握手永远由 A 发起（`tr.Dial`）、C 被动 accept（`ln.Accept`）**，不会因为谁先打洞、或者走的是 `-send` 还是 `-recv` 而反过来——C 朝 A 打洞（`punchOnly`）只是替 A 即将发出的 QUIC Initial 在自己这侧提前开洞，C 自己从不主动 dial 出去；打洞全灭时 A 会转去对所有候选并发做真实 QUIC 拨号竞速（见下），但发起方依旧是 A。
 
+**鉴权与升级：** 新版目标端（无论 QUIC 直连还是经 VPS 盲转发）都要求 `websocket.client.receive.allow` 配置发起方的 email 和 UUID（TCP/UDP 不要求 `receive.dir`）。独立 broker 保留普通 WebSocket 登录鉴权，不检查组织、设备名册或数据库；嵌入方可用 `nat.PeerAdmission` 在建立新连接时额外检查。新版目标始终验证与 TLS 连接绑定的 UUID 挑战应答，每个新 TCP 流、UDP 会话或文件流再检查当前本地 `receive.allow`。已建立的流不受影响，获准的新流仍可复用连接。常驻端的 WebSocket 文件/WOL 每次打开也读取当前策略，WOL 仍要求 `wol: true`。
+
+**QUIC 兼容矩阵（直连、经 VPS 盲转发均适用）：**
+
+| 发起端 | 目标端 | 结果 |
+|---|---|---|
+| 旧 | 旧 | 保持原有 QUIC 行为；经过新版 broker 也一样（仍受可选身份策略约束）。 |
+| 旧 | 新 | 拒绝；新版目标只接受证明协议的 ALPN，不接受仅有 token 的连接。 |
+| 新 | 旧 | 拒绝；新版发起端只提供证明协议的 ALPN，不重试旧 QUIC，也不会把 UUID 发给旧目标。 |
+| 新 | 新 | 目标启用 `direct.accept`，且根据本地 `receive.allow` 验证证明通过后才放行。包括文件传输在内，即使在 TLS 内也不发送 UUID 本身。 |
+
+`d_request` / `d_punch` / `d_ready` / `d_offer` 的线协议不变。旧 broker 只要支持所选路径，且已经在 `d_punch` 中填入它认证过的发起方 email，即可为新版端点转发信令；缺少该 email 时新版目标拒绝。VPS 只盲转发，不参与 QUIC 证明协商。同一路由上的两个 QUIC 端点应一起升级，不会自动回落到 WebSocket 中继。显式 `via: relay`（WebSocket TCP）仍需两端和 broker 支持该协议，由目标验证 UUID；文件命令独立的 `-via relay` 模式不变。请从 YAML 删除已废弃的 `direct.managed`；该字段会被忽略，不能改变准入行为。
+
 配置：
 
 ```yaml
@@ -153,6 +168,10 @@ websocket:
     forward:                         # 复用同一张白名单: 未映射的 tag 一律拒绝
       - tag: rdp
         target: 192.168.1.10:3389
+    receive:
+      allow:
+        - email: office
+          uuid: "<发起方 UUID>"
 
 # A（发起的一方，入口在自己机器上）
 websocket:
@@ -163,7 +182,7 @@ websocket:
     email: office
     direct:
       rules:
-        - listen: "both://:13389"    # 本机入口, mstsc 连这里; 协议前缀 tcp://(默认,可不写)/udp://both://
+        - listen: "both://127.0.0.1:13389"    # 本机入口, mstsc 连这里; 协议前缀 tcp://(默认,可不写)/udp://both://
           forward:
             email: home              # 直连到这个 email 的订阅端
             tag: rdp                 # 选对方 forward[] 里的哪条规则(白名单选号), 不是内网目标端口, 对方没配这个 tag 就拒绝
@@ -184,7 +203,9 @@ A↔C 那一跳不再只走 IPv6。四类候选**同时**探测、同时打洞�
 
 **默认不自动收本机接口地址**（网卡上的 IP）。这类候选只在"两台机器同网段"时才有用，而这里面向的场景主要是跨网——两台机器分处不同网络，中间隔着 CGNAT 或真正的公网。不自动扫描是因为一台机器常有多张网卡（物理网卡、容器桥接、VPN 虚拟网卡等），自动枚举出来的地址大多数对对端毫无意义，只会占服务端候选上限（见下）的名额、干扰排查。如果用户明确知道两台机器实际共享哪个局域网段，可以用 `websocket.client.direct.lanAddrs` 手工把这个网段的本机 IP 加为候选，参与打洞/QUIC 拨号竞速——只填 IP、不填端口（端口随连接生命周期变化，填了也作废），不可达的地址跟其它候选一样超时静默落选，无副作用。
 
-**多条都通了才谈优先级**，按实测 RTT 加一个地址类型偏置（相当于给它减去一点 RTT，让它更容易胜出）：
+**双方都配置 `lanAddrs` 时，普通直连会额外发起独立的 LAN 尝试。** LAN 地址用当前 QUIC 端口立即交换，不等公网反射或端口映射收集结束；常规直连同时进行。哪条尝试先完成 QUIC 握手和对端身份验证就用哪条。LAN 不通、对端没有配置 LAN 地址，或信令服务端、接收端版本较旧时，仍然可以使用常规直连。此优化不用于 `via` 中继。
+
+**常规直连内部**，多条打洞候选都回包时，按实测 RTT 加一个地址类型偏置（相当于给它减去一点 RTT，让它更容易胜出）：
 
 | 地址类型 | 偏置 | 含义 |
 |---|---|---|
@@ -234,7 +255,7 @@ PUNCH/PONG/WHOAMI/SEEN 这几个打洞控制包是明文 ASCII 协议，走的�
 
 `client.direct.encrypt: true` 给本机作为打洞发起方（A）时发出的打洞控制包加一层 AES-256-GCM：**密钥从本次会话的一次性 `token` 派生**（A 生成、经服务端 B 的信令发给对端，两边都有），按角色派生出双向 key，每个包用独立的随机 nonce（不用递增计数器，适配无序并发的 UDP 打洞场景）。
 
-**为什么用 token 而不是 uuid、因此不需要任何身份配置**：这层加密的**唯一目的是防 DPI**（抹掉明文特征串），**不承担鉴权**（鉴权在别处）。密钥只需"两边都有、且运营商 DPI 中间盒看不到"——`token` 正好满足（它只在 TLS 保护的信令里传，DPI 在打洞包路径上看不到它）。所以 `direct.encrypt` 是个**纯开关**：打开即用，**不再需要 `uuid` / `receive.allow`**。（B 能看到 token、理论上能解打洞包，但打洞包里只有 `verb+nonce`、没有秘密，防的是运营商不是 B。）
+**为什么打洞加密使用 token 而不是 UUID**：这层加密的**唯一目的是防 DPI**（抹掉明文特征串），**不承担鉴权**（鉴权在别处）。密钥只需"两边都有、且运营商 DPI 中间盒看不到"——`token` 正好满足（它只在 TLS 保护的信令里传，DPI 在打洞包路径上看不到它）。所以 `direct.encrypt` 是个**纯开关**：打开即用，**不改变 QUIC 的 UUID 证明要求**。（B 能看到 token、理论上能解打洞包，但打洞包里只有 `verb+nonce`、没有秘密，防的是运营商不是 B。）
 
 **按 client 一次性开关，不是按 `direct.rules[]` 每条规则单独配**：对 `direct.rules[]` 端口转发与 `-send`/`-recv` 文件传输同时生效。
 
@@ -246,10 +267,28 @@ websocket:
     direct:
       encrypt: true   # 纯开关, 无需 uuid/receive.allow; 对 rules[] 与 -send/-recv 同时生效; 两端要一致
       rules:
-        - listen: "both://:13389"
+        - listen: "both://127.0.0.1:13389"
           forward:
             email: home
             tag: rdp
+```
+
+### WebSocket TCP 中继（`via: relay`）
+
+在本机的 `direct.rules[]` 入口中填写区分大小写的保留值 `via: relay`，让 TCP 流量经两端连接到同一服务端的 WebSocket 转发。`listen` 只支持 `tcp://` 或省略前缀，拒绝 `udp://` 和 `both://`。此路径不走 QUIC，也不回落到 UDP。省略 `via` 仍走 QUIC 直连，填写 VPS 订阅方的 email 则走下面的盲转发中继。
+
+目标端仍须开启 `direct.accept: true`，配置允许中继的 `forward` 标签，并在 `receive.allow` 配置发起方的 email 和 UUID，以在拨号前校验凭证。与 VPS 盲转发不同，此路径的 TCP 数据经过服务端。它不改变原生文件命令独立的 `-via relay` 模式。
+
+```yaml
+websocket:
+  client:
+    direct:
+      rules:
+        - listen: "127.0.0.1:12222"
+          forward:
+            email: home@example.com
+            tag: ssh
+          via: relay
 ```
 
 ### 经 VPS 盲转发中继（`via` / `direct.relay`）
@@ -263,9 +302,9 @@ A、C 都在受限 CGNAT 后、彼此直连怎么都打不通，但两台各自�
    └───────────▶  VPS 专用中转 socket  ◀──────────┘   数据不经 B; B 只交换地址/指纹
 ```
 
-- **信令几乎全复用直连那套**：`d_request` 加 `via`、`d_punch` 加中继腿标记、`d_offer`/`d_ready`/`d_punching` 原样用，只新增一个 `d_relay_open`(B→VPS 让它开 socket 探 E)。
+- **信令几乎全复用直连那套**：`d_request` 加 `via`、`d_punch` 加中继腿标记、`d_offer`/`d_ready`/`d_punching` 原样用，`d_relay_open` 用于打开 VPS 套接字，`d_punch` 同时用于目标交接和登记 VPS 腿。
 - **两条腿都是"居民→云"打洞**：A、C 都先打、VPS 停着等各自的 nudge 再打回去（复用 `direct.punchFirst` 那套顺序机制）。任一腿打不通，整条中继失败、不再兜底。
-- **鉴权在 A↔C 端到端、绕开不可信的 VPS**：A 用 C 的证书指纹固定校验对面是真 C；C 在 e2e QUIC 首条流上对 A 做一次 **uuid 挑战-应答**（发随机 nonce，A 回 `HMAC(uuid, nonce ‖ C的证书指纹)`），按自己的 `receive.allow` 里 A 的 uuid 验——**uuid 全程不上网**，绑 C 指纹防 VPS 层重放。所以 C 侧要在 `receive.allow` 里配 A 的 uuid（与文件传输复用同一份名单）。
+- **端到端鉴权**：A 固定校验 C 的证书指纹，C 按本机 `receive.allow` 验证 A 的 QUIC UUID 证明（`HMAC-SHA256(UUID, nonce || TLS exporter)`）。B 与盲转发 VPS 均看不到原始 UUID。
 - **`direct.encrypt` 与中继无关**：中继的安全不依赖它，它只是给两条腿的打洞包防 DPI。
 - **会话复用包含完整入口/路由身份**：A 按 `listen + 目标 email + forward.tag + via` 复用 QUIC；不同本地入口、同一目标经不同 VPS、或直连与经 VPS 中继，彼此不会误用对方的 session。`listen` 的隔离也避免两条同目标 UDP 规则的回程入口互相覆盖。
 
@@ -312,7 +351,7 @@ websocket:
     direct:
       punchFirst: true
       rules:
-        - listen: "both://:13389"     # mstsc 连这里
+        - listen: "both://127.0.0.1:13389"     # mstsc 连这里
           forward:
             email: home                # 最终目标 C
             tag: rdp
@@ -371,7 +410,7 @@ websocket:
 
 `allow` 里的 `email` 只是备注/查找用——标明这个 `uuid` 是谁的机器，服务端（B）从不校验它，任何一个拿到合法账号密码的人都能在自己的 `client.email` 里填别人的地址（`email` 本来就"用于定位用户，不鉴权"，见「配置字段」）。真正的凭证是 `uuid`：对端必须自带与这里配置一致的 `websocket.client.uuid`，才能通过校验（直连路径是精确比对，中继路径是能否用它解密，见下）。
 
-发送方的 `websocket.client.uuid` 不可手动配（配置文件里没有这个字段）：启动时自动生成一个随机值，持久化到配置文件同目录、同名的**隐藏文件**（`router.yaml` 对应 `.router.uuid`，`office.yaml` 对应 `.office.uuid`；Windows 上还会打上隐藏属性。生成后会打在启动日志里，方便复制），重启不会变。它是程序自己维护的状态而不是配置，所以不跟 `router.yaml` 摆在一起显眼处——拷贝配置时别顺手把它也带走，两台机器同一个 uuid 等于同一个身份。老版本留下的 `router.uuid`（不带点）在下次启动时会被自动改名成 `.router.uuid`，uuid 的值不变，对端 `receive.allow` 不用改。去发送方的启动日志抄一次这个值，填进接收方这里的 `allow[].uuid` 即可。
+发送方的 `websocket.client.uuid` 不可手动配（配置文件里没有这个字段）：启动时自动生成一个随机值，持久化到配置文件同目录、同名的**隐藏文件**（`router.yaml` 对应 `.router.uuid`，`office.yaml` 对应 `.office.uuid`；Windows 上还会打上隐藏属性。不会记录原值，请按密钥保护该文件），重启不会变。它是程序自己维护的状态而不是配置，所以不跟 `router.yaml` 摆在一起显眼处——拷贝配置时别顺手把它也带走，两台机器同一个 uuid 等于同一个身份。老版本留下的 `router.uuid`（不带点）在下次启动时会被自动改名成 `.router.uuid`，uuid 的值不变，对端 `receive.allow` 不用改。从发送方的 UUID 状态文件安全读取并传递该值，填进接收方这里的 `allow[].uuid` 即可。
 
 身份是按**配置文件**分的，不是按物理机器：同一份配置文件下的多个 `client` 块（`websocket.clients[]`）共用一个 uuid；但用 `-c` 指向不同的配置文件（哪怕在同一目录下）会各自生成独立的 uuid，不会共用——这与"一份配置文件本身就是一份独立、可单独拷贝到别处的设置"这个前提一致，不去猜测两份配置是不是描述同一台物理机器。
 
@@ -425,8 +464,8 @@ anyproxy -send bigfile.zip -to home@example.com -via relay
 
 `receive.allow` 在两条路径下都有效，但核验方式不同：
 
-- **`direct`**：发送方在 QUIC 流首部（已经端到端加密，B 看不到）自报 `(email, uuid)`，接收方按 email 查到期望的 uuid，逐字比对。
-- **`relay`**：uuid 直接被当作这次传输的加密密钥的派生来源——接收方按发送方自报的 email 查到 uuid，用它加密/解密整段数据；能不能解密+校验通过本身就是身份证明，不需要另外声明一次。这带来一个额外的好处：**中继路径现在也是端到端加密的**，B 全程只转发密文，连 email/uuid 这些字段的值都不需要保密。
+- **`direct`**：broker 向目标转达发起方 email；发起方在专用 QUIC 鉴权流上使用随机挑战和 TLS exporter 证明拥有 UUID。即使在 TLS 内也不发送原始 UUID。每个文件流重新检查目标当前的 allow 条目。
+- **`relay`**：uuid 直接被当作这次传输的加密密钥的派生来源——接收方按broker 转达的发起方 email 查到 uuid，用它加密/解密整段数据；能不能解密+校验通过本身就是身份证明，不需要另外声明一次。这带来一个额外的好处：**中继路径现在也是端到端加密的**，B 全程只转发密文，连 email/uuid 这些字段的值都不需要保密。
 
 选哪条：两条路径现在都是端到端加密，主要看能不能打洞——能打洞就用 `direct`（延迟更低，不占 B 的带宽）；打洞失败、或者双方所在网络已知走不通打洞（比如同一个运营商大内网互相看不见）时用 `relay`，代价是吞吐受 B 的带宽限制。
 
@@ -441,7 +480,7 @@ anyproxy -send bigfile.zip -to home@example.com -via relay@example.com
 email 都带 `@`，不会字面撞上这两个词。打洞对象从对端换成 VPS 的中继端点，QUIC/TLS 依旧
 端到端在两个订阅方之间、VPS 只盲转发不透明包（看不到内容）——**不是** `-via relay` 那条经
 B 转发的路径，只是把"打洞打给谁"换成了 VPS。`receive.allow` 里还要多验一次：接收方在
-e2e QUIC 流首部对发送方做一次 uuid 挑战-应答（nonce 绑证书指纹防中继层重放），核验依据
+e2e QUIC 流首部对发送方做一次 uuid 挑战-应答（nonce 与 TLS exporter 绑定以防跨连接重放），核验依据
 仍是同一份 `receive.allow`，不需要另配。适用双方都在受限 CGNAT 后彼此直连打不通、但各自
 能连通该 VPS 的场景。
 
@@ -653,7 +692,7 @@ websocket:
 | `pass` | 鉴权密码，**与服务端一致**；参与 token 计算，漏配会鉴权失败。与 `key` 二选一。服务端要求它至少 18 位、英文字母和数字都要有，但这条强度校验只在服务端做——本机不判断，弱密码照样会拿去发起连接，让新版本订阅端也能连尚未升级的旧服务端 |
 | `key` | 鉴权私钥（`anyproxy -genkey` 生成），与 `pass` 二选一、都配时用它；对应公钥配在服务端 `users[].key` |
 | `email` | 本订阅端身份，用于服务端/对端定位（HTTP 路径辅助、TCP 路径按它匹配 `server.forward.email`、文件传输 `-to`/`receive.allow` 按它查表）。非空，本身不参与鉴权、也不是安全边界 |
-| `uuid` | 这份配置的身份凭证，只在文件传输(`-send`)的收发双方之间使用，B 完全不感知。**不可在配置文件里配**：启动时自动生成并持久化到配置文件同目录、同名的隐藏文件（`router.yaml` 对应 `.router.uuid`），重启不变；`-c` 指向不同配置文件各自独立、不共用。生成后打在启动日志里，复制给对端配进它的 `receive.allow[].uuid`。见「文件传输」 |
+| `uuid` | 这份配置的身份凭证，用于端到端对端鉴权，不发送给 B。**不可在配置文件里配**：启动时自动生成并持久化到配置文件同目录、同名的隐藏文件（`router.yaml` 对应 `.router.uuid`），重启不变；`-c` 指向不同配置文件各自独立、不共用。从状态文件安全读取并传递给对端配进它的 `receive.allow[].uuid`。见「文件传输」 |
 | `subscribe` | HTTP 头订阅规则数组，每条 `{key, val}`；路径 A 用 |
 | `forward` | 裸 TCP 转发目标规则数组（路径 B），每条 `{tag, target}`，见下 |
 | `direct.accept` | `true` 时起 QUIC 监听并把端点通告给服务端，允许其它订阅方直连自己（路径 C，见下）；监听按需起、空闲释放，平时不占端口 |
@@ -759,7 +798,8 @@ websocket:
 
 | 字段 | 说明 |
 |------|------|
-| `listen` | 本机入口监听地址，如 `:13389`；`:13389` 绑 `[::]` 双栈，IPv4 客户端也能连。可带协议前缀 `tcp://`(默认,可不写)/`udp://`/`both://`，如 `both://:13389`——两种协议在 QUIC 上走不同承载（stream / datagram），见下文「TCP 与 UDP」；`both://` 常用于 RDP |
+| `listen` | 本机入口监听地址，如 `:13389`；`:13389` 绑 `[::]` 双栈，IPv4 客户端也能连。可带协议前缀 `tcp://`(默认,可不写)/`udp://`/`both://`，如 `both://127.0.0.1:13389`——两种协议在 QUIC 上走不同承载（stream / datagram），见下文「TCP 与 UDP」；`both://` 常用于 RDP |
+| `allowIP` | 可选。限制访问本条 `listen` 的 TCP/UDP 源 IP，例如 `["127.0.0.1", "::1", "192.168.1.0/24"]`。支持 IPv4、IPv6 和 CIDR；不填或 `[]` 不限制，绑定非回环地址时会提示未限制来源。地址写错时跳过整条监听规则并记录日志。此项不替代接收方鉴权 |
 | `forward.email` | 直连到这个 email 的订阅方（即 C，须与本条 `server` 连接下的另一订阅方一致） |
 | `forward.tag` | 告诉 C 用它自己 `client.forward[]` 里 `tag` 等于这个值的哪条规则；**不是**要 dial 的内网目标端口，也不是上面 `listen` 的端口——它从来就不是端口号，只是个字符串选择器（此字段以前叫 `forwardPort`，类型是 `uint16`，容易被当成端口看待，现已改名为 `tag`、类型是 `string`）。故意设计成白名单选号：没有它 A 只凭 `email` 就能让 C 转发到 C 配过的任意内网目标，有了它 C 只认自己 `forward` 里列出的 tag，未列出的一律拒绝 |
 | `via` | 可选。填一台公网 VPS 的 email(那台需开 `direct.relay`)，则经它盲转发到 `email`(最终目标 C)，而非直连；留空=直连。适用 A、C 都在受限 CGNAT 后彼此打不通、但各自能连通 VPS 的场景，见「经 VPS 盲转发中继」 |
@@ -826,7 +866,7 @@ websocket:
 - **直连打洞失败没有中继回落**：A 的入口连接会直接被关掉，日志打 `nat direct entry ... failed: no path to <email>: <每条候选卡在哪>`。这是设计如此，不是 bug——直连和中继是两条独立路径，互不兜底；要经中继就配 `server.forward`，不要指望 `direct` 失败会自动退回去。
 - **`-send` 打洞失败同理，退出码非零、一个字节都不传**：常见原因是双方都在严格 NAT/CGNAT 后面、所有候选（反射器 v4/v6、端口映射、手工配置的 `direct.lanAddrs`）连同打洞全灭后的 QUIC 拨号竞速兜底全部失败——终端上会打印 `send: direct connect to <email> failed, nothing was sent: ...`，带着每条候选的失败原因。
 - **收文件的一端没配 `receive.dir`**：发送端会收到 `peer does not accept files (websocket.client.receive.dir is not set)` 并非零退出；这不是打洞失败，是对端明确拒绝，检查 C 的配置而不是查网络。
-- **`receive.allow` 里 email 对了，但 `uuid` 没抄对**：直连报 `email %s is not in websocket.client.receive.allow, or its uuid does not match`；中继因为 uuid 直接是加密密钥，对不上会在解密阶段失败（错误信息不会明说"uuid 不对"，因为中继路径这一步本来就无法区分"密钥错"和"数据被篡改"，两者都必须一律拒绝）。去发送方的启动日志确认 `websocket.client.uuid` 到底是什么，跟接收方 `receive.allow[].uuid` 逐字比对。
+- **`receive.allow` 里 email 对了，但 `uuid` 没抄对**：直连报 `email %s is not in websocket.client.receive.allow, or its uuid does not match`；中继因为 uuid 直接是加密密钥，对不上会在解密阶段失败（错误信息不会明说"uuid 不对"，因为中继路径这一步本来就无法区分"密钥错"和"数据被篡改"，两者都必须一律拒绝）。从发送方的 UUID 状态文件确认 `websocket.client.uuid` 到底是什么，与接收方的 `receive.allow[].uuid` 核对。
 - **`receive.allow` 留空**：现在语义是"谁都不接受"，不是旧版的"不限制"——uuid 缺失时没法做身份比对，也没法给中继派生密钥，没有"不限制"这个选项了，必须显式配对方。
 
 ## 示例

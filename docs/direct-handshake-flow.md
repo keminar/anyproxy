@@ -22,7 +22,8 @@
 |---|---|---|
 | `d_request` | A → B | 报自己的候选 + 本次 token(+ `via`/`twoPhase`) |
 | `d_relay_open` | B → VPS | 让 VPS 开中继 socket 并回报端点 E |
-| `d_punch` | B → C / B → VPS | 让 C 朝 E 打洞; 或让 VPS 登记一条腿的候选 |
+| `d_punch` | B → C | 让 C 朝 E 打洞并回复 ready（消息 ID 非 0） |
+| `d_punch` | B → VPS | 让盲转发 VPS 登记一条腿的候选（消息 ID 为 0） |
 | `d_ready` | C/VPS → B | 回报候选 + 证书指纹(VPS 的指纹为空) |
 | `d_offer` | B → A | 把端点交给 A; 两段式时先发"只有 E"的半截 |
 | `d_punching` | A/C → B → VPS | 打洞 nudge: "我已经朝你打过包了" |

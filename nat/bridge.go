@@ -1,6 +1,7 @@
 package nat
 
 import (
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -40,6 +41,9 @@ type Bridge struct {
 
 	// Buffered channel of outbound messages.
 	send chan []byte
+
+	// Non-nil for a broker TCP stream; stops a backpressured write on teardown.
+	peerTCPDone <-chan struct{}
 }
 
 // setCloseReason 由 bridge_hub 收到 METHOD_CLOSE 时调用, 记下对端带回的原因(可能为空)。
@@ -93,25 +97,31 @@ func (b *Bridge) Write(p []byte) (n int, err error) {
 		log.Println("nat_debug_write_chan", msg.ID, md5Val)
 	}
 
-	cmsg := &CMessage{client: b.client, message: msg}
-	b.client.hub.broadcast <- cmsg
+	// Count bytes only after the Hub accepts the frame into this client's queue.
+	// This is not an acknowledgement from the peer.
+	if b.peerTCPDone != nil {
+		if !b.client.enqueuePeerTCPUntil(msg, peerTCPQueueWait, b.peerTCPDone) {
+			return 0, errors.New("websocket TCP relay closed or queue stalled")
+		}
+		return len(p), nil
+	}
+	if err := b.client.hub.Send(&CMessage{client: b.client, message: msg}); err != nil {
+		return 0, err
+	}
 	return len(p), nil
 }
 
 // Open 通知websocket 创建连接。tag 仅用于裸TCP路径(ConnTCP), 供订阅方查固定
 // target; HTTP 路径传空串即可。
-func (b *Bridge) Open(tag string) {
+func (b *Bridge) Open(tag string) error {
 	msg := &Message{ID: b.reqID, Type: b.typ, Method: METHOD_CREATE, Tag: tag}
-	//b.client.send <- msg //注意:不能直接写send会与close有并发安全冲突
-	cmsg := &CMessage{client: b.client, message: msg}
-	b.client.hub.broadcast <- cmsg
+	return b.client.hub.Send(&CMessage{client: b.client, message: msg})
 }
 
 // CloseWrite 通知tcp关闭连接
-func (b *Bridge) CloseWrite() {
+func (b *Bridge) CloseWrite() error {
 	msg := &Message{ID: b.reqID, Type: b.typ, Method: METHOD_CLOSE}
-	cmsg := &CMessage{client: b.client, message: msg}
-	b.client.hub.broadcast <- cmsg
+	return b.client.hub.Send(&CMessage{client: b.client, message: msg})
 }
 
 // WritePump 从websocket hub读数据写到请求http端
@@ -135,7 +145,7 @@ func (b *Bridge) WritePump() (written int64, err error) {
 			nw, err = b.conn.Write(message)
 			if config.DebugLevel >= config.LevelDebugBody {
 				md5Val, _ := md5Byte(message)
-				log.Println("nat_debug_write_proxy", md5Val, err, "\n", string(message))
+				log.Println("nat_debug_write_proxy", md5Val, err, "bytes", len(message))
 			}
 			if err != nil {
 				return
@@ -149,9 +159,7 @@ func (b *Bridge) WritePump() (written int64, err error) {
 
 // CopyBuffer 传输数据
 func (b *Bridge) CopyBuffer(dst io.Writer, src io.Reader, srcname string) (written int64, err error) {
-	//如果设置过大会耗内存高，4k比较合理
-	size := 4 * 1024
-	buf := make([]byte, size)
+	buf := make([]byte, 8*1024)
 	i := 0
 	for {
 		i++

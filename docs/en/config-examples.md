@@ -362,6 +362,10 @@ websocket:
     forward:
       - tag: rdp                # reuse the same whitelist: unmapped tags are all rejected
         target: 192.168.1.10:3389
+    receive:
+      allow:
+        - email: office@example.com
+          uuid: "<initiator UUID>"
 ```
 
 ```yaml
@@ -375,7 +379,7 @@ websocket:
     email: office@example.com
     direct:
       rules:
-        - listen: "both://:13389" # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp://both://, RDP 8+ uses both://
+        - listen: "both://127.0.0.1:13389" # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp://both://, RDP 8+ uses both://
           forward:
             email: home@example.com # directly connect to the subscriber with this email
             tag: rdp                # which rule in the peer's forward[] to pick (whitelist index), not the intranet target port; rejected if peer didn't configure this tag
@@ -389,7 +393,7 @@ Usage: `mstsc` connects to `127.0.0.1:13389`, but the actual bytes go over the A
     direct:
       encrypt: true
       rules:
-        - listen: "both://:13389"
+        - listen: "both://127.0.0.1:13389"
           forward:
             email: home@example.com
             tag: rdp
@@ -411,10 +415,10 @@ websocket:
       dir: D:/incoming          # received files land here; also the root dir allowed to be fetched; without dir both send and receive are rejected
       allow:                    # one entry per {email, uuid}; empty = accept from no one
         - email: office@example.com
-          uuid: 3fa85f64-5717-4562-b3fc-2c963f66afa6   # copy from A's startup log, see below
+          uuid: 3fa85f64-5717-4562-b3fc-2c963f66afa6   # read securely from A's UUID state file, see below
 ```
 
-`email` is just a note/lookup aid; the real credential is `uuid` — the identity of this config, which can't be manually set in A's config file: A auto-generates it on first start and prints it in the log (also persisted to a hidden file with the same name in the config file's directory, e.g. `office.yaml` corresponds to `.office.uuid`, unchanged across restarts). Copy that value here (`receive.allow[].uuid` is a manually configurable field). Note it's "per config file" not "per machine": on the same machine, using `-c` to point at different config files generates independent uuids each, not shared.
+`email` is just a note/lookup aid; the real credential is `uuid` — the identity of this config, which can't be manually set in A's config file: A auto-generates it on first start without logging its value (persisted to a hidden file with the same name in the config file's directory, e.g. `office.yaml` corresponds to `.office.uuid`, unchanged across restarts). Copy that value here (`receive.allow[].uuid` is a manually configurable field). Note it's "per config file" not "per machine": on the same machine, using `-c` to point at different config files generates independent uuids each, not shared.
 
 **`allow` is bidirectional**: whoever is listed here can both send files to `dir` and fetch things under `dir`. So `dir` should point to a directory dedicated to file exchange; don't casually point it at an important location.
 

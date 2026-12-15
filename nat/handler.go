@@ -17,11 +17,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/keminar/anyproxy/utils/conf"
-	"github.com/keminar/anyproxy/utils/tools"
-
 	"github.com/gorilla/websocket"
 	"github.com/keminar/anyproxy/config"
+	"github.com/keminar/anyproxy/utils/conf"
+	"github.com/keminar/anyproxy/utils/tools"
 )
 
 // wsClientConn 订阅方单条 server 连接的私有状态。一个进程可同时订阅多台 server,
@@ -57,6 +56,30 @@ func (w *wsClientConn) liveAuthCfg() conf.WsClient {
 	return cfg
 }
 
+// livePeerReceive takes a target-side policy snapshot for a new flow.
+// A removed or ambiguous profile fails closed, not back to the startup allow list.
+func (w *wsClientConn) livePeerReceive(c *Client) conf.ClientReceive {
+	router := conf.RouterConfig()
+	if router == nil || c == nil {
+		return conf.ClientReceive{}
+	}
+	var found *conf.ClientReceive
+	for _, cfg := range router.Websocket.ClientList() {
+		connect := strings.TrimPrefix(tools.FillPort(cfg.Connect), "ws://")
+		if cfg.Email != c.Email || connect != w.cfg.Connect || cfg.Host != c.peerHost {
+			continue
+		}
+		if found != nil {
+			return conf.ClientReceive{}
+		}
+		found = &cfg.Receive
+	}
+	if found == nil {
+		return conf.ClientReceive{}
+	}
+	return *found
+}
+
 // logf 带 [tag] 前缀打日志, 多条 server 连接并发时便于按前缀区分。
 func (w *wsClientConn) logf(format string, args ...interface{}) {
 	log.Printf("[%s] %s", w.tag, fmt.Sprintf(format, args...))
@@ -71,7 +94,7 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
 	// ClientList 的注释)——这里必须再单独判一次, 否则数组里漏配 connect 的那一项
 	// 会真的拿一个空地址反复拨号重试, 而不是"这条不生效"。
 	if cfg.Connect == "" || cfg.User == "" || cfg.Email == "" {
-		log.Printf("ws client entry incomplete (connect=%q user=%q email=%q), donot connect\n", cfg.Connect, cfg.User, cfg.Email)
+		log.Print("ws client entry incomplete; check connect, user and email")
 		return
 	}
 	// 这条配置没有任何理由让常驻进程为它发起连接(见 conf.WsClient.
@@ -82,7 +105,7 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
 	// subscribe is empty"日志, 不如不发起。这条配置本身仍然完好, 可以被
 	// pickClientConfig 挑去跑 -send/-recv, 那条路径不经过这里, 不受影响。
 	if !cfg.WantsPersistentConnect() {
-		log.Printf("ws client entry email=%q has nothing for a persistent connection to do (no subscribe/forward/direct.rules/direct.accept/direct.relay/receive.dir set, or sendRecvOnly is set); skip connect\n", cfg.Email)
+		log.Print("ws client has no persistent connection work or sendRecvOnly is set; skip connect")
 		return
 	}
 	addrs := strings.Split(cfg.Connect, "://")
@@ -99,7 +122,6 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
 		relayForward: buildRelayForward(cfg.Forward),
 		tag:          cfg.Connect,
 	}
-	go w.hub.run()
 	go w.bridge.run()
 
 	// QUIC 直连。
@@ -125,6 +147,7 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
 			w.logf("warning: both direct.accept and direct.relay are enabled; this machine will BOTH accept direct connections to its own forward targets AND blindly relay others' traffic to third parties (open-relay-like). Enable only direct.relay for a dedicated relay VPS, or only direct.accept for a normal target host, unless you intentionally want both roles")
 		}
 		w.direct = newDirectPeer(w.tag, cfg, w.forward)
+		w.direct.liveReceive = w.livePeerReceive
 		w.direct.startEntries(cfg.Direct.Rules)
 		go w.direct.reapSessions()
 		if cfg.Direct.Accept {
@@ -243,7 +266,9 @@ func (w *wsClientConn) connect(interrupt chan os.Signal) {
 	}
 	w.logf("websocket auth and subscribe ok")
 
-	client := &Client{hub: w.hub, conn: c, send: make(chan *Message, SEND_CHAN_LEN), bridge: w.bridge, forward: w.relayForward, tag: w.tag, receive: w.cfg.Receive, uuid: w.cfg.UUID}
+	client := &Client{hub: w.hub, conn: c, send: make(chan *Message, SEND_CHAN_LEN), bridge: w.bridge, forward: w.relayForward, tag: w.tag, receive: w.cfg.Receive, uuid: w.cfg.UUID, Email: live.Email, peerHost: live.Host, liveReceive: w.livePeerReceive}
+	client.hub.Register(client)
+	defer client.hub.Unregister(client)
 	if w.direct != nil {
 		// 直连信令要经这条新连接收发, 每次重连都要重新挂上。
 		// 不需要在这里通告端点: 端点是收到请求时当场探测的, 不预先上报。
@@ -255,11 +280,6 @@ func (w *wsClientConn) connect(interrupt chan os.Signal) {
 		// 是 C 的 UDP 端点, websocket 重连并不会让它失效。
 		client.setUplink(w.uplink)
 	}
-	client.hub.register <- client
-	defer func() {
-		client.hub.unregister <- client
-	}()
-
 	go client.writePump()
 	done := make(chan struct{})
 	go func() { //客户端的client.readRump
@@ -274,13 +294,9 @@ func (w *wsClientConn) connect(interrupt chan os.Signal) {
 			w.logf("interrupt")
 			interruptClose = true
 
-			// Cleanly close the connection by sending a close message and then
-			// waiting (with timeout) for the server to close the connection.
-			err := c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-			if err != nil {
-				w.logf("write close: %v", err)
-				return
-			}
+			// Let writePump drain admitted messages and write the close frame; it is
+			// the sole websocket writer.
+			client.hub.Unregister(client)
 			select {
 			case <-done:
 			case <-time.After(time.Second):

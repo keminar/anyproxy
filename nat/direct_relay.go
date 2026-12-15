@@ -136,7 +136,7 @@ func (d *directPeer) onRelayOpen(msg *Message) {
 	// 失效——而"名单看着生效、实际没拦住"正是这个字段改名重做前的老毛病, 不能换个形式
 	// 再来一遍。没配 relayEmail 的部署走不到这两个分支, 行为完全不变。
 	if len(d.cfg.Direct.RelayEmail) > 0 && open.Email == "" {
-		d.logf("relay: refused relay-open for token %s: relayEmail is configured but the server sent no requester email (old server?)", shortToken(open.Token))
+		d.debugf("relay: refused relay-open for token %s: relayEmail is configured but the server sent no requester email (old server?)", shortToken(open.Token))
 		reply(DirectReady{Err: "relayEmail is configured on this relay but the signaling server did not provide the requester email; upgrade server B"})
 		return
 	}
@@ -144,17 +144,17 @@ func (d *directPeer) onRelayOpen(msg *Message) {
 		// 日志里记完整 email: 运维要照着它决定加不加名单。回给对端的话不带 email, 与
 		// file_pull.go 回错时不外传本机细节是同一个口径——对面自己是谁它清楚, 本机的
 		// 名单配成什么样没有理由告诉它。
-		d.logf("relay: refused relay-open for token %s from %s: not in relayEmail", shortToken(open.Token), open.Email)
+		d.debugf("relay: refused relay-open for token %s from %s: not in relayEmail", shortToken(open.Token), open.Email)
 		reply(DirectReady{Err: "this relay does not accept relay requests from your email"})
 		return
 	}
 	rb, err := d.openRelay(open.Token)
 	if err != nil {
-		d.logf("relay: open for token %s failed: %v", shortToken(open.Token), err)
+		d.debugf("relay: open for token %s failed: %v", shortToken(open.Token), err)
 		reply(DirectReady{Err: fmt.Sprintf("cannot open relay endpoint: %v", err)})
 		return
 	}
-	d.logf("relay: opened binding for token %s, endpoint(s) %v", shortToken(open.Token), rb.endpoints)
+	d.debugf("relay: opened binding for token %s, endpoint(s) %v", shortToken(open.Token), rb.endpoints)
 	// 复用 d_ready 把 E 报回: 中继不终结 TLS, 无证书指纹(留空)。B 按这条 pending 是中继
 	// 会话处理, 不校验指纹(见 direct_broker.go onReady)。
 	reply(DirectReady{Candidates: candsFromAddrs(rb.endpoints), Endpoint: firstOf(rb.endpoints)})
@@ -263,7 +263,7 @@ func (d *directPeer) newDynamicPublicRelaySocket() (*net.UDPConn, []string, erro
 		eps = append(eps, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 	}
 	eps = dedupStrings(eps)
-	d.logf("relay: using random local port %d with configured public IPs, endpoint(s) %v", port, eps)
+	d.debugf("relay: using random local port %d with configured public IPs, endpoint(s) %v", port, eps)
 	return conn, eps, nil
 }
 
@@ -328,14 +328,14 @@ func (d *directPeer) gatherRelayEndpoints(conn *net.UDPConn) ([]string, error) {
 	}
 	// "问哪个反射器、从哪个本地端口问"都记下来: 中继端点只能靠反射器问出来, 这一步失败
 	// 整条中继就开不出来, 排查时要能和服务端反射器日志、本机 `ss`、安全组逐项对上。
-	d.logf("relay: probing reflector(s) %v for our public endpoint (local socket %s)", targets, conn.LocalAddr())
+	d.debugf("relay: probing reflector(s) %v for our public endpoint (local socket %s)", targets, conn.LocalAddr())
 	for _, r := range targets {
 		ep, err := probeReflectorConn(conn, r)
 		if err != nil {
 			fails = append(fails, err.Error())
 			continue
 		}
-		d.logf("relay: reflector %s sees us as %s", r, ep)
+		d.debugf("relay: reflector %s sees us as %s", r, ep)
 		eps = append(eps, ep)
 	}
 	eps = dedupStrings(eps)
@@ -421,7 +421,7 @@ func (d *directPeer) registerRelayLeg(token, email string, cands []directCandida
 	rb := d.relays[token]
 	d.relayMu.Unlock()
 	if rb == nil {
-		d.logf("relay: leg %s for unknown token %s (open not done yet or expired)", email, shortToken(token))
+		d.debugf("relay: leg %s for unknown token %s (open not done yet or expired)", email, shortToken(token))
 		return
 	}
 	leg := &relayLeg{
@@ -440,7 +440,7 @@ func (d *directPeer) registerRelayLeg(token, email string, cands []directCandida
 		}
 	}
 	if len(leg.candAddrs) == 0 {
-		d.logf("relay: leg %s has no usable candidate, ignoring", email)
+		d.debugf("relay: leg %s has no usable candidate, ignoring", email)
 		return
 	}
 	rb.mu.Lock()
@@ -456,7 +456,7 @@ func (d *directPeer) registerRelayLeg(token, email string, cands []directCandida
 	// 把这条腿登记的候选原样记下来(含来源标记 cands, 以及解析后的 ip:port)。这是后面判断
 	// "primeLeg 为什么被触发"的基准: 拿它和 VPS 实际看到的来源地址对比, 一眼能看出是端口
 	// 不同(真漂移)、IP 不同(多出口/换池), 还是两者一致(那才是真的不该触发)。
-	d.logf("relay: registered leg %s (token %s) with candidates %v -> %v, holding punch until its nudge",
+	d.debugf("relay: registered leg %s (token %s) with candidates %v -> %v, holding punch until its nudge",
 		email, shortToken(token), cands, leg.candAddrs)
 
 	// 停着等这条腿的 nudge(居民朝 E 打过第一发后经 B 转来)才朝它发包。
@@ -484,7 +484,7 @@ func (d *directPeer) registerRelayLeg(token, email string, cands []directCandida
 			return
 		}
 		if leg.addr.Load() == nil {
-			rb.peer.logf("relay: leg %s never answered any of its candidates %v — this relay could not reach it "+
+			rb.peer.debugf("relay: leg %s never answered any of its candidates %v — this relay could not reach it "+
 				"(check: are any of them a public address this relay can actually route to? a private/LAN-only "+
 				"candidate is never reachable from a public relay; if this relay has no IPv6 route, a v6-only "+
 				"candidate list is equally unreachable — see this relay's own reflector-probe log for which "+
@@ -531,7 +531,7 @@ func (d *directPeer) fireRelayLeg(token, email string) {
 // 与它实际用的源端口不一致, 这一发会打空, 中继打不通。这是打洞的固有边界, 不做兜底, 见
 // docs/direct-relay-design.md §7「已知不支持」。
 func (rb *relayBinding) punchLeg(leg *relayLeg) {
-	rb.peer.logf("relay: leg %s nudged, punching toward it at %v (until it answers)", leg.email, leg.candAddrs)
+	rb.peer.debugf("relay: leg %s nudged, punching toward it at %v (until it answers)", leg.email, leg.candAddrs)
 	rb.punchAddrs(leg, leg.candAddrs, true)
 }
 
@@ -563,7 +563,7 @@ func (rb *relayBinding) forwardLoop() {
 			select {
 			case <-rb.done:
 			default:
-				d.logf("relay: read on token %s stopped: %v", shortToken(rb.token), err)
+				d.debugf("relay: read on token %s stopped: %v", shortToken(rb.token), err)
 			}
 			return
 		}
@@ -579,10 +579,10 @@ func (rb *relayBinding) forwardLoop() {
 			// 同样的几个包重发一次、换来同样几个 pong 被盲转给对侧再丢掉。只有真实地址不在
 			// 候选里(端口漂移了)时, "朝真实地址补一次主动发送"才有意义。
 			if from.candHasAddr(src) {
-				d.logf("relay: first packet from leg %s (token %s) at %s, matches its candidate, no priming needed",
+				d.debugf("relay: first packet from leg %s (token %s) at %s, matches its candidate, no priming needed",
 					from.email, shortToken(rb.token), src)
 			} else {
-				d.logf("relay: first packet from leg %s (token %s) at %s, NOT among candidates %v, priming our own path back to it",
+				d.debugf("relay: first packet from leg %s (token %s) at %s, NOT among candidates %v, priming our own path back to it",
 					from.email, shortToken(rb.token), src, from.candAddrs)
 				go rb.primeLeg(from, src)
 			}
@@ -592,7 +592,7 @@ func (rb *relayBinding) forwardLoop() {
 			continue // 对侧还没亲自发过包证明这个地址通, 不猜、不转发
 		}
 		if _, err := rb.conn.WriteToUDP(buf[:n], dst); err != nil {
-			d.logf("relay: forward %s->%s on token %s failed: %v", from.email, to.email, shortToken(rb.token), err)
+			d.debugf("relay: forward %s->%s on token %s failed: %v", from.email, to.email, shortToken(rb.token), err)
 			continue
 		}
 		rb.touch()
@@ -644,13 +644,13 @@ func (rb *relayBinding) punchAddrs(leg *relayLeg, addrs []*net.UDPAddr, stopWhen
 				// 从第二发起才谈"目的已达成就别再噪声了"。
 				if stopWhenLearned && i > 0 && leg.addr.Load() != nil {
 					logged.Do(func() {
-						rb.peer.logf("relay: leg %s answered after %d punch(es), our path back to it is open, stopping",
+						rb.peer.debugf("relay: leg %s answered after %d punch(es), our path back to it is open, stopping",
 							leg.email, i)
 					})
 					return
 				}
 				if _, err := rb.conn.WriteToUDP(directPacket(verbPunch+" "+newNonce()), addr); err != nil {
-					rb.peer.logf("relay: punch leg %s at %s failed: %v", leg.email, addr, err)
+					rb.peer.debugf("relay: punch leg %s at %s failed: %v", leg.email, addr, err)
 					return
 				}
 				time.Sleep(directPunchGap)
@@ -695,7 +695,7 @@ func (rb *relayBinding) classify(src *net.UDPAddr) (from, to *relayLeg) {
 		switch len(hits) {
 		case 1:
 			from = hits[0]
-			rb.peer.logf("relay: classify %s -> leg %s by unique-IP fallback (port differs from candidates %v), token %s",
+			rb.peer.debugf("relay: classify %s -> leg %s by unique-IP fallback (port differs from candidates %v), token %s",
 				srcStr, from.email, from.candAddrs, shortToken(rb.token))
 		case 0:
 			// 完全陌生的来源: 丢弃(注入防护)。不记日志, 免得被扫描噪声刷屏。
@@ -704,7 +704,7 @@ func (rb *relayBinding) classify(src *net.UDPAddr) (from, to *relayLeg) {
 			for _, l := range hits {
 				names = append(names, l.email)
 			}
-			rb.peer.logf("relay: classify %s matches %d legs' candidate IPs %v, ambiguous, dropping (token %s)",
+			rb.peer.debugf("relay: classify %s matches %d legs' candidate IPs %v, ambiguous, dropping (token %s)",
 				srcStr, len(hits), names, shortToken(rb.token))
 		}
 	}
@@ -768,7 +768,7 @@ func (d *directPeer) reapRelay() {
 			rb := d.relays[token]
 			delete(d.relays, token)
 			go func(token string, rb *relayBinding) {
-				d.logf("relay: closing idle binding token %s (idle %s)", shortToken(token), rb.idleFor().Round(time.Second))
+				d.debugf("relay: closing idle binding token %s (idle %s)", shortToken(token), rb.idleFor().Round(time.Second))
 				rb.close()
 			}(token, rb)
 		}

@@ -88,6 +88,12 @@ var TUNBypassIfIndex int
 // 为空表示网关探测失败，动态 /32 不启用，出向环路只能靠 loopguard 兜底。
 var TUNBypassGW string
 
+// TUNWinEngineActive 标记 Windows WinDivert 引擎当前是否真的在运行（tun/tun_windows.go
+// 的 Run 置位/复位）。proto 的 Windows dialer 靠它判断是否需要把出向连接的本地源端口
+// 钉进 egress 段：引擎没跑时, 没有谁会按端口段放行/捕获出向连接, 钉端口只会白白限制
+// 可用源端口, 甚至被目标侧按源端口做访问控制拒绝, 所以未启用时必须走普通 dial。
+var TUNWinEngineActive bool
+
 // TUNInboundPorts macOS 专用: 需要放行回包的入站 TCP 端口(如 SSH 22)。
 // utun 的 0/1 路由会把「入站连接的回包」也吸进 TUN 导致对外服务断; macOS 无源策略
 // 路由, 靠 pf reply-to 让这些端口的回包沿物理网卡原路返回。为空=不启用。

@@ -1,6 +1,7 @@
 package nat
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -60,8 +61,18 @@ var upgrader = websocket.Upgrader{
 // 现有 yaml 配置方式完全不受影响。cloudme 在启动信令服务端之前把它设成查库回调即可。
 //
 // 回调返回的 ServerUser 语义与 yaml 里的一致：Key 为该账号（具体那台机器）的 Ed25519 公钥（base64），
-// 设为非空即走密钥挑战-应答鉴权（见 authByKey）；Disable=true 或未提供任何凭据时直接拒绝。
+// 设为非空即走密钥挑战-应答鉴权（见 authByKeys）；Disable=true 或未提供任何凭据时直接拒绝。
 var AuthLookup func(user, email string) (conf.ServerUser, bool)
+
+// ClientAdmission optionally rechecks a dynamic account after authentication and
+// subscription, before the client is visible to the hub. publicKey is the exact
+// key that verified the challenge (empty for password auth). On success the hook
+// must call register exactly once, synchronously, with its opaque Client.AuthData.
+// register returns only once the client is visible; the hook may serialize it
+// with revocation. Install the hook before starting the server.
+// sourceIP is derived by clientIPOf, never directly from untrusted headers.
+// viaProxy is true even when a trusted proxy supplied no usable sourceIP.
+var ClientAdmission func(ctx context.Context, user, email, publicKey, sourceIP string, viaProxy bool, register func(any))
 
 // connSeq 服务端(B)连接序号, 用于给每条连接生成一个贯穿其生命周期的日志前缀
 // (见 serveWs 的 tag), 方便在同一 email 多次重连/并发中继时把日志行对上号。
@@ -127,15 +138,11 @@ func Eable() bool {
 // NewServer 开启服务
 func NewServer(addr *string) {
 	hub := newHub()
-	go hub.run()
 	bridge := newBridgeHub()
 	go bridge.run()
 	setServerState(hub, bridge, true)
 
-	// 闭包直接捕获本次装配的 hub, 不再每次请求去读全局量 —— 少一次共享读, 语义也更直白。
-	http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-		serveWs(hub, w, r)
-	})
+	mux := newWebSocketMux(hub, bridge)
 
 	// 直连用的 UDP 反射器, 绑同一个端口号(TCP/UDP 互不冲突), 订阅方可直接从 websocket
 	// 的连接地址推出它, 不用额外配置。订阅方必须用 QUIC 那个 socket 去问它要端点 ——
@@ -148,7 +155,7 @@ func NewServer(addr *string) {
 	time.Sleep(2 * time.Second)
 	for i := 0; i < 1000; i++ {
 		// 副服务，出错不退出并定时重试。方便主服务做平滑重启
-		err := http.ListenAndServe(*addr, nil)
+		err := http.ListenAndServe(*addr, mux)
 		if err != nil {
 			log.Printf("ListenAndServe: num=%d, err=%v ,retry\n", i, err)
 		}
@@ -156,12 +163,21 @@ func NewServer(addr *string) {
 	}
 }
 
+// Do not serve the global mux: it may contain unrelated diagnostic handlers.
+func newWebSocketMux(hub *Hub, bridge *BridgeHub) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		serveWs(hub, bridge, w, r)
+	})
+	return mux
+}
+
 // serveWs handles websocket requests from the peer.
-func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
+func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request) {
 	// 白名单非空时，可信代理必须提供真实客户端 IP，不能以代理地址代替。
 	clientIP, fromProxy := clientIPOf(r)
 	if !serverIPAllowedWithLoopback(clientIP, !fromProxy) {
-		log.Printf("serveWs deny ip %s, not in websocket.server.allowIP\n", clientIP)
+		log.Print("serveWs denied by websocket.server.allowIP")
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -211,30 +227,37 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	}
 	if !found || su.Disable {
 		if found {
-			log.Printf("serveWs client email %s ignore, user %s is disabled\n", user.Email, user.User)
+			log.Printf("[%s] serveWs account disabled", tag)
 		} else {
-			log.Printf("serveWs client email %s ignore, user is error\n", user.Email)
+			log.Printf("[%s] serveWs unknown account", tag)
 		}
 		conn.WriteMessage(websocket.TextMessage, []byte("user err"))
 		return
 	}
 	// 只收紧动态账号，避免修改旧 YAML 的空密码行为。
 	if lookup != nil && len(su.Keys) == 0 && su.Key == "" && su.Pass == "" {
-		log.Printf("[%s] serveWs client email %s ignore, dynamic user %s has no credentials\n", tag, user.Email, user.User)
+		log.Printf("[%s] serveWs missing dynamic credentials", tag)
 		conn.WriteMessage(websocket.TextMessage, []byte("auth err: no credentials configured"))
 		return
 	}
-	if err := authClient(conn, user, su); err != nil {
-		log.Printf("serveWs client email %s ignore, %v\n", user.Email, err)
+	publicKey, err := authenticateClient(conn, user, su)
+	if err != nil {
+		log.Printf("[%s] serveWs authentication failed", tag)
 		return
 	}
-	conn.WriteMessage(websocket.TextMessage, []byte("ok"))
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("ok")); err != nil {
+		return
+	}
+	admit := ClientAdmission
+	if lookup != nil && admit != nil {
+		conn.SetReadDeadline(time.Now().Add(authKeyWait))
+	}
 
 	// 订阅
 	var tmpSub []SubscribeMessage
 	err = conn.ReadJSON(&tmpSub)
 	if err != nil {
-		log.Printf("serveWs client email %s ignore, %v\n", user.Email, err)
+		log.Printf("[%s] serveWs could not read subscriptions", tag)
 		return
 	}
 	var subscribe []SubscribeMessage
@@ -248,25 +271,40 @@ func serveWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 		// 而非静态 yaml 规则决定 —— 允许空订阅保持在线, 不必为了"有活干"而配
 		// forward/direct/receive。静态配置模式仍走原规则(emptySubscribeAllowed)。
 		if lookup != nil {
-			log.Printf("[%s] serveWs client email %s empty subscribe, allowed (dynamic auth)\n", tag, user.Email)
+			log.Printf("[%s] serveWs empty subscriptions allowed (dynamic auth)", tag)
 		} else if reason, ok := emptySubscribeAllowed(user); ok {
-			log.Printf("[%s] serveWs client email %s empty subscribe, allowed for %s\n", tag, user.Email, reason)
+			log.Printf("[%s] serveWs empty subscriptions allowed for %s", tag, reason)
 		} else {
-			log.Printf("[%s] serveWs client email %s ignore, subscribe is empty\n", tag, user.Email)
+			log.Printf("[%s] serveWs empty subscriptions rejected", tag)
 			conn.WriteMessage(websocket.TextMessage, []byte("subscribe empty err"))
 			return
 		}
 	}
-	conn.WriteMessage(websocket.TextMessage, []byte("ok"))
+	conn.SetReadDeadline(time.Time{})
+	client := &Client{hub: hub, bridge: bridge, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP, remoteIPViaProxy: fromProxy, traceForwardWrites: true}
+	if lookup != nil && admit != nil {
+		admit(r.Context(), user.User, user.Email, publicKey, clientIP, fromProxy, func(data any) {
+			client.AuthData = data
+			hub.Register(client)
+			registered = true
+		})
+		if !registered {
+			return
+		}
+		conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.TextMessage, []byte("ok")); err != nil {
+			hub.Disconnect(client)
+			return
+		}
+	} else {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte("ok")); err != nil {
+			return
+		}
+		hub.Register(client)
+		registered = true
+	}
 
-	clientNum := hub.ClientCount()
-	// 注册连接
-	client := &Client{hub: hub, conn: conn, send: make(chan *Message, SEND_CHAN_LEN), User: user.User, Email: user.Email, Subscribe: subscribe, tag: tag, RemoteIP: clientIP}
-	client.hub.register <- client
-	registered = true
-	clientNum++ //这里不用len计算是因为chan异步不确认谁先执行
-
-	log.Printf("[%s] serveWs client email %s user %s ip %q connected, subscribe %v, total client nums %d\n", tag, user.Email, user.User, clientIP, subscribe, clientNum)
+	log.Printf("[%s] serveWs connected subscriptions=%d clients=%d", tag, len(subscribe), hub.ClientCount())
 
 	go client.writePump()
 	go client.serverReadPump()
@@ -415,29 +453,34 @@ func ipInCIDR(ip net.IP, cidr string) bool {
 //
 // 失败时原因已经回给对端, 返回的 error 只用于服务端日志。
 func authClient(conn *websocket.Conn, user AuthMessage, su conf.ServerUser) error {
+	_, err := authenticateClient(conn, user, su)
+	return err
+}
+
+func authenticateClient(conn *websocket.Conn, user AuthMessage, su conf.ServerUser) (string, error) {
 	// Keys(多把)是 cloudme-broker 注入的活凭据集合, 优先于 yaml 里的单把 Key。
 	if len(su.Keys) > 0 {
 		if !user.KeyAuth {
 			conn.WriteMessage(websocket.TextMessage, []byte(
 				"auth err: server expects key auth for this user, please set websocket.client.key"))
-			return fmt.Errorf("user %s is key-auth, but client sent a password token", user.User)
+			return "", fmt.Errorf("user %s is key-auth, but client sent a password token", user.User)
 		}
-		return authByKeys(conn, user, su.Keys)
+		return authByKeys(conn, su.Keys)
 	}
 	if su.Key != "" {
 		if !user.KeyAuth {
 			conn.WriteMessage(websocket.TextMessage, []byte(
 				"auth err: server expects key auth for this user, please set websocket.client.key"))
-			return fmt.Errorf("user %s is key-auth, but client sent a password token", user.User)
+			return "", fmt.Errorf("user %s is key-auth, but client sent a password token", user.User)
 		}
-		return authByKey(conn, user, su.Key)
+		return authByKeys(conn, []string{su.Key})
 	}
 	if user.KeyAuth {
 		conn.WriteMessage(websocket.TextMessage, []byte(
 			"auth err: server has no key for this user, please use websocket.client.pass"))
-		return fmt.Errorf("user %s is password-auth, but client asked for key auth", user.User)
+		return "", fmt.Errorf("user %s is password-auth, but client asked for key auth", user.User)
 	}
-	return authByPass(conn, user, su.Pass)
+	return "", authByPass(conn, user, su.Pass)
 }
 
 // authByPass 密码方案: token = md5(user|pass|xtime), xtime 必须落在时间窗口内。
@@ -473,25 +516,19 @@ func authByPass(conn *websocket.Conn, user AuthMessage, pass string) error {
 	return nil
 }
 
-// authByKey 密钥方案: 服务端发一次性随机数, 客户端用私钥签名, 服务端用配置里的公钥验签。
-// 随机数只用一次, 防重放不靠时间戳, 所以这条路径完全不看时钟。
-func authByKey(conn *websocket.Conn, user AuthMessage, pubKey string) error {
-	return authByKeys(conn, user, []string{pubKey})
-}
-
 // authByKeys 是多把公钥版本: 挑战只发一次、签名只收一次, 然后拿候选公钥逐把验签。
 //
 // 为什么可以只发一次挑战: 挑战值与被验的是同一段字节, 换的只是"用哪把公钥解"。
 // 一个账号名下有多台机器各自生成密钥对时(cloudme 的一人多钥), 只有这样才能让
 // 任何一台都能连上, 而不是"必须跟最早那把一致"。
-func authByKeys(conn *websocket.Conn, user AuthMessage, pubKeys []string) error {
+func authByKeys(conn *websocket.Conn, pubKeys []string) (string, error) {
 	challengeB64, challenge, err := newAuthChallenge()
 	if err != nil {
 		conn.WriteMessage(websocket.TextMessage, []byte("auth err: server failed to create challenge"))
-		return fmt.Errorf("create challenge: %w", err)
+		return "", fmt.Errorf("create challenge: %w", err)
 	}
 	if err := conn.WriteJSON(AuthChallenge{Challenge: challengeB64}); err != nil {
-		return fmt.Errorf("send challenge: %w", err)
+		return "", fmt.Errorf("send challenge: %w", err)
 	}
 	// 这一步比密码方案多一个来回, 必须有超时: 对端不回签名的话, 没有 deadline 就会
 	// 一直挂在这里占着连接。读完立刻清掉, 后面的 readPump 会设它自己的 deadline。
@@ -500,12 +537,12 @@ func authByKeys(conn *websocket.Conn, user AuthMessage, pubKeys []string) error 
 	err = conn.ReadJSON(&sig)
 	conn.SetReadDeadline(time.Time{})
 	if err != nil {
-		return fmt.Errorf("read signature: %w", err)
+		return "", fmt.Errorf("read signature: %w", err)
 	}
 	var lastErr error
 	for _, pubKey := range pubKeys {
 		if err := verifyChallenge(pubKey, challenge, sig.Signature); err == nil {
-			return nil
+			return pubKey, nil
 		} else {
 			lastErr = err
 		}
@@ -514,5 +551,5 @@ func authByKeys(conn *websocket.Conn, user AuthMessage, pubKeys []string) error 
 		lastErr = errors.New("no public key configured for this user")
 	}
 	conn.WriteMessage(websocket.TextMessage, []byte("key err: "+lastErr.Error()))
-	return fmt.Errorf("key auth failed: %w", lastErr)
+	return "", fmt.Errorf("key auth failed: %w", lastErr)
 }

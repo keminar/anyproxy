@@ -61,54 +61,63 @@ func notify(filePath string) {
 	dir := filepath.Dir(filePath)
 	target := filepath.Clean(filePath)
 
-	reload := func() {
-		conf, err := LoadRouterConfig(filePath)
-		if err != nil {
-			log.Println(fmt.Sprintf("config file %s load err:%s", "router", err.Error()))
-			return
-		}
-		SetRouterConfig(&conf)
-		log.Println("config file reloaded:", filePath)
-	}
-
-	done := make(chan bool)
-	go func() {
-		defer close(done)
-		// 合并短时间内的多次事件: 原子保存常一次触发 Rename+Create+Chmod 多个事件,
-		// 就地写入也可能触发多次 Write, 用防抖定时器只重载一次。
-		const debounceWait = 200 * time.Millisecond
-		var debounce *time.Timer
-		for {
-			select {
-			case event, ok := <-watcher.Events:
-				if !ok {
-					return
-				}
-				// 只关心目标文件, 忽略同目录下其它文件的事件
-				if filepath.Clean(event.Name) != target {
-					continue
-				}
-				if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
-					continue
-				}
-				if debounce == nil {
-					debounce = time.AfterFunc(debounceWait, reload)
-				} else {
-					debounce.Reset(debounceWait)
-				}
-			case err, ok := <-watcher.Errors:
-				if !ok {
-					return
-				}
-				log.Println("config notify watcher error:", err)
-			}
-		}
-	}()
-
 	err = watcher.Add(dir)
 	if err != nil {
 		log.Println("config notify add dir err", err)
 		return
 	}
-	<-done
+
+	// 合并短时间内的多次事件: 原子保存常一次触发 Rename+Create+Chmod 多个事件,
+	// 就地写入也可能触发多次 Write。由同一个循环执行重载，避免并发发布旧快照。
+	const debounceWait = 200 * time.Millisecond
+	var debounce *time.Timer
+	var fire <-chan time.Time
+	defer func() {
+		if debounce != nil {
+			debounce.Stop()
+		}
+	}()
+	for {
+		select {
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			// 只关心目标文件, 忽略同目录下其它文件的事件
+			if filepath.Clean(event.Name) != target {
+				continue
+			}
+			if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
+				continue
+			}
+			if debounce == nil {
+				debounce = time.NewTimer(debounceWait)
+			} else {
+				debounce.Reset(debounceWait)
+			}
+			fire = debounce.C
+		case <-fire:
+			fire = nil
+			if err := reloadRouterConfig(filePath); err != nil {
+				log.Printf("config reload rejected; previous configuration retained: %v", err)
+			} else {
+				log.Println("config file reloaded:", filePath)
+			}
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			log.Println("config notify watcher error:", err)
+		}
+	}
+}
+
+// Parse and validate the whole candidate before publishing any part of it.
+func reloadRouterConfig(filePath string) error {
+	candidate, err := LoadRouterConfig(filePath)
+	if err != nil {
+		return err
+	}
+	SetRouterConfig(&candidate)
+	return nil
 }

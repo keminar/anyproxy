@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -373,8 +374,8 @@ var defaultLocalPorts = []int{21, 22}
 
 // isLocalTCPPort 判断端口在 localport 模式下是否走本地直连。
 // 未配置 default.localPort 时用默认的 21/22；一旦配置则完全以配置为准(覆盖而非追加)。
-func isLocalTCPPort(port uint16) bool {
-	ports := conf.RouterConfig().Default.LocalPort
+func isLocalTCPPort(cfg *conf.Router, port uint16) bool {
+	ports := cfg.Default.LocalPort
 	if len(ports) == 0 {
 		ports = defaultLocalPorts
 	}
@@ -387,9 +388,9 @@ func isLocalTCPPort(port uint16) bool {
 }
 
 // 查询配置
-func findHost(dstName, dstIP string) conf.Host {
-	defMatch := conf.RouterConfig().Default.Match
-	for _, h := range conf.RouterConfig().Hosts {
+func findHost(cfg *conf.Router, dstName, dstIP string) conf.Host {
+	defMatch := cfg.Default.Match
+	for _, h := range cfg.Hosts {
 		if h.Matched(dstName, defMatch) || h.Matched(dstIP, defMatch) {
 			return h
 		}
@@ -408,8 +409,72 @@ func getString(val string, def string, def2 string) string {
 	return val
 }
 
+// authorizeIngress is shared by ordinary tunnels and HTTP-to-WebSocket forwarding.
+func (s *tunnel) authorizeIngress(cfg *conf.Router, host conf.Host) error {
+	// TUN traffic originates from the local virtual interface.
+	if !s.req.TUN {
+		if ip, ok := s.isAllowedWithConfig(cfg, host.AllowIP); !ok {
+			return fmt.Errorf("%s is not allowed", ip)
+		}
+	}
+	return nil
+}
+
+// Match deny rules against the actual numeric destination, independently of the
+// hostname rule used to select the route. A matching deny takes precedence.
+func checkDestinationIP(cfg *conf.Router, ip netip.Addr) error {
+	ip = ip.WithZone("")
+	normalized := ip.Unmap()
+	for _, host := range cfg.Hosts {
+		if host.Target != "deny" {
+			continue
+		}
+		literal, err := netip.ParseAddr(host.Name)
+		if (err == nil && literal.WithZone("").Unmap() == normalized) ||
+			host.Matched(normalized.String(), cfg.Default.Match) || host.Matched(ip.String(), cfg.Default.Match) {
+			return fmt.Errorf("deny destination IP %s", normalized)
+		}
+	}
+	return nil
+}
+
+var errNoNumericDestination = errors.New("no numeric destination")
+
+// For a direct connection never hand an unchecked domain to the dialer to
+// resolve again. This also covers direct fallback from remote DNS mode.
+func (s *tunnel) directAddress(cfg *conf.Router, dstName, dstIP string, dstPort uint16) (string, string, error) {
+	if dstIP == "" {
+		if literal, err := netip.ParseAddr(dstName); err == nil {
+			dstIP = literal.String()
+		} else if dstName != "" {
+			dstIP, _ = s.lookup(dstName, "")
+		}
+	}
+	ip, err := netip.ParseAddr(dstIP)
+	if err != nil {
+		return "", "", fmt.Errorf("%w for %q", errNoNumericDestination, dstName)
+	}
+	if err := checkDestinationIP(cfg, ip); err != nil {
+		return "", "", err
+	}
+	if dnsutil.IsBlackholeIP(ip.Unmap().String()) {
+		return "", "", fmt.Errorf("blackhole IP cannot be dialed directly for %q", dstName)
+	}
+	network, addr := s.buildAddress(dstName, ip.Unmap().String(), dstPort, true)
+	return network, addr, nil
+}
+
 // handshake 和server握手
-func (s *tunnel) handshake(proto string, dstName, dstIP string, dstPort uint16) (err error) {
+func (s *tunnel) handshake(proto string, dstName, dstIP string, dstPort uint16) error {
+	cfg := conf.RouterConfig()
+	host := findHost(cfg, dstName, dstIP)
+	if err := s.authorizeIngress(cfg, host); err != nil {
+		return err
+	}
+	return s.handshakeAuthorized(cfg, host, proto, dstName, dstIP, dstPort)
+}
+
+func (s *tunnel) handshakeAuthorized(cfg *conf.Router, host conf.Host, proto string, dstName, dstIP string, dstPort uint16) (err error) {
 	// 死循环兜底: 同机 A(TUN)+B(bypass, 仅Linux) 若 bypass 未生效, 句柄会堆积且都指向同一目标,
 	// 全局在传连接冲高后某目标占比过大即判为环路, 拒绝其新连接以解开环路。
 	// 正常应由 mode=bypass 根治, 此为最后防线。
@@ -427,20 +492,11 @@ func (s *tunnel) handshake(proto string, dstName, dstIP string, dstPort uint16) 
 	s.guardKey = guardKey
 
 	var state cache.DialState
-	// 先取下配置，再决定要不要走本地dns解析，否则未解析域名DNS解析再超时卡半天，又不会被缓存
-	host := findHost(dstName, dstIP)
-	// TUN 流量来自本机虚拟网卡，属受信任的本地流量，跳过 allowIP 检查
-	if !s.req.TUN {
-		if ip, ok := s.isAllowed(host.AllowIP); !ok {
-			err = fmt.Errorf("%s is not allowed", ip)
-			return err
-		}
-	}
 	var confTarget string
 	if proto == protoTCP {
-		confTarget = getString(host.Target, conf.RouterConfig().Default.TCPTarget, "auto")
+		confTarget = getString(host.Target, cfg.Default.TCPTarget, "auto")
 	} else {
-		confTarget = getString(host.Target, conf.RouterConfig().Default.Target, "auto")
+		confTarget = getString(host.Target, cfg.Default.Target, "auto")
 	}
 	// routeTag: 未命中带 target 的 host 规则(host.Target 为空)即走了 default, 标出本次按哪类
 	// 默认分流及其策略值(tcp 用 default.tcpTarget, http/https 用 default.target)。不单独占一行,
@@ -456,21 +512,29 @@ func (s *tunnel) handshake(proto string, dstName, dstIP string, dstPort uint16) 
 	}
 	// localport: 命中的端口走本地直连，其余走代理。内置 21/22/3306(ftp/ssh/mysql)，可在配置追加。
 	if confTarget == "localport" {
-		if isLocalTCPPort(dstPort) {
+		if isLocalTCPPort(cfg, dstPort) {
 			confTarget = "local"
 		} else {
 			confTarget = "remote"
 		}
 	}
-	confDNS := getString(host.DNS, conf.RouterConfig().Default.DNS, "local")
+	confDNS := getString(host.DNS, cfg.Default.DNS, "local")
 
 	// tcp 请求，如果是解析的IP被禁（代理端也无法telnet），不知道域名又无法使用远程dns解析，只能手动换ip
 	// 例如域名解析到 192.0.2.10 不可达时，可配置为另一个可达地址。
 	if host.IP != "" {
 		dstIP = host.IP
+	} else if ip, parseErr := netip.ParseAddr(dstName); dstIP == "" && parseErr == nil {
+		dstIP = ip.String()
 	} else if dstName != "" && confDNS != "remote" && !s.req.TUN {
 		// http请求的dns解析；TUN 连接的目标 IP 已由内核路由确定，无需重新解析
 		dstIP, state = s.lookup(dstName, dstIP)
+	}
+
+	if ip, parseErr := netip.ParseAddr(dstIP); parseErr == nil {
+		if err := checkDestinationIP(cfg, ip); err != nil {
+			return err
+		}
 	}
 
 	// 黑洞哨兵 IP: 目标 IP 命中黑洞地址(系统 hosts 或本配置把域名指向不可路由的哨兵 IP,
@@ -510,8 +574,11 @@ func (s *tunnel) handshake(proto string, dstName, dstIP string, dstPort uint16) 
 			// 近期直连已失败(短缓存内): 跳过重复直连, 直接走代理; 且标记直连不可用
 			autoDirectFailed = true
 		} else {
-			network, connAddr := s.buildAddress(dstName, dstIP, dstPort, true)
-			if connAddr != "" {
+			network, connAddr, addressErr := s.directAddress(cfg, dstName, dstIP, dstPort)
+			if addressErr != nil && !errors.Is(addressErr, errNoNumericDestination) {
+				return addressErr
+			}
+			if addressErr == nil {
 				forName := ""
 				if dstName != "" {
 					forName = " for " + dstName
@@ -542,7 +609,7 @@ func (s *tunnel) handshake(proto string, dstName, dstIP string, dstPort uint16) 
 	// 误伤(local 应始终直连)。proxyServer 保持空, 下方走 else 分支直连。
 	if confTarget != "local" {
 		// 全局代理实时取值以支持热加载: 命令行 -p(固定) 优先于配置 default.proxy(可热改)。
-		globalSpec := config.IfEmptyThen(config.ProxyCmdline, conf.RouterConfig().Default.Proxy, "")
+		globalSpec := config.IfEmptyThen(config.ProxyCmdline, cfg.Default.Proxy, "")
 		proxyConfigured := host.Proxy != "" || globalSpec != ""
 		// localFallback: 链路上出现过 " local" 后缀, 代理都不通时「显式允许」走本地直连。
 		localFallback := false
@@ -648,17 +715,16 @@ func (s *tunnel) handshake(proto string, dstName, dstIP string, dstPort uint16) 
 			return
 		}
 	} else {
-		network, connAddr := s.buildAddress(dstName, dstIP, dstPort, true)
-		if connAddr != "" {
-			if dstName == "" {
-				log.Println(trace.ID(s.req.ID), fmt.Sprintf("direct to %s%s", connAddr, routeTag))
-			} else {
-				log.Println(trace.ID(s.req.ID), fmt.Sprintf("direct to %s for %s%s", connAddr, dstName, routeTag))
-			}
-			err = s.dail(network, connAddr, 0)
-		} else {
-			err = errors.New("dstName && dstIP is empty")
+		network, connAddr, addressErr := s.directAddress(cfg, dstName, dstIP, dstPort)
+		if addressErr != nil {
+			return addressErr
 		}
+		if dstName == "" {
+			log.Println(trace.ID(s.req.ID), fmt.Sprintf("direct to %s%s", connAddr, routeTag))
+		} else {
+			log.Println(trace.ID(s.req.ID), fmt.Sprintf("direct to %s for %s%s", connAddr, dstName, routeTag))
+		}
+		err = s.dail(network, connAddr, 0)
 	}
 	if err != nil {
 		return
@@ -868,6 +934,10 @@ func (s *tunnel) httpConnect(network, connAddr string, target string, encrypt bo
 
 // IP限制
 func (s *tunnel) isAllowed(allows []string) (string, bool) {
+	return s.isAllowedWithConfig(conf.RouterConfig(), allows)
+}
+
+func (s *tunnel) isAllowedWithConfig(cfg *conf.Router, allows []string) (string, bool) {
 	// 本机流量默认放行，无需列入 allowIP:
 	//   - 回环地址(127.0.0.1/::1): 一定来自本机
 	//   - TUN 网卡自身 IP: 本机经 TUN 出来的流量(如 iptables 把 TUN 流量重定向回监听端口)
@@ -878,15 +948,16 @@ func (s *tunnel) isAllowed(allows []string) (string, bool) {
 		return "", true
 	}
 
-	allows = append(allows, conf.RouterConfig().AllowIP...)
-	if len(allows) == 0 {
+	if len(allows) == 0 && len(cfg.AllowIP) == 0 {
 		return "", true
 	}
 
 	userIP := net.ParseIP(s.inboundIP)
-	for _, p := range allows {
-		if iPInCIDR(userIP, p) {
-			return "", true
+	for _, list := range [][]string{allows, cfg.AllowIP} {
+		for _, entry := range list {
+			if iPInCIDR(userIP, entry) {
+				return "", true
+			}
 		}
 	}
 	return s.inboundIP, false

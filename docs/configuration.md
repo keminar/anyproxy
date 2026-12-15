@@ -2,7 +2,11 @@
 
 配置文件默认路径 `conf/router.yaml`（可用 `-c` 指定）。查找顺序：当前工作目录 `conf/` → 程序目录 `conf/` → 源码目录 `conf/`。
 
-`default` 与 `hosts` 支持热加载（`watcher: true` 时改文件即生效），其余项需重启。
+启用 `watcher: true` 后，`default`、`hosts` 等支持热加载的设置会自动更新。修改监听地址需要重启。
+
+配置必须是单个 YAML 文档。顶层和 hosts 的 allowIP 等访问策略校验失败、目标策略无效或包含多个文档时拒绝加载。普通未知字段可能被忽略；部分非策略字段类型错误只记录错误数量，其余设置仍会生效。热加载失败时保留上一份有效配置。空 IP 白名单不限制来源，但 receive.allow 为空表示不接受任何对端。详见[热加载](hot-reload.md)。
+
+HTTP 请求在进入普通转发或 WebSocket 转发之前均执行来源白名单。订阅端本地代理按自身配置复核最终目的地；直连只拨已检查的数字地址。如果将 DNS 或出站连接交给外部代理，需在该代理的出口配置目标 ACL。
 
 本页按配置段逐项说明。路由语义（`target`/`proxy`/`match`/`dns` 等）的细节见 [routing.md](routing.md)；TUN/bypass/loopGuard 见 [tun-features.md](tun-features.md) 与 [multi-instance-loop.md](multi-instance-loop.md)。
 
@@ -207,8 +211,8 @@ macOS/Windows 已移除 bypass 模式：macOS 入站回包用 `tun.inboundPorts`
 | `websocket.client.subscribe` | 订阅头部信息列表，元素为 `{key, val}` |
 | `websocket.client.forward` | 订阅端裸TCP转发目标列表，元素为 `{tag, target}`；`tag` 需与服务端 `server.forward[].tag` 一致才配对，未匹配到的一律拒绝 |
 | `websocket.client.uuid` | 本订阅端身份凭证，仅文件传输收发双方使用；**不在配置里写**，启动时自动生成并持久化到同名隐藏文件 `.router.uuid`，重启不变 | — |
-| `websocket.client.direct.accept` | `true` 时起 QUIC 监听并把端点通告服务端，允许其它订阅方直连自己（路径 C） | — |
-| `websocket.client.direct.rules` | 本机 QUIC 直连入口规则数组，每条 `{listen, forward: {email, tag}, via}`；`listen` 可带 `tcp://`(默认)/`udp://`/`both://` 前缀；`forward.tag`(原 `forwardPort`, 现为字符串)选对方 `forward[]` 里的哪条规则，不是端口号 | — |
+| `websocket.client.direct.accept` | `true` 时起 QUIC 监听并把端点通告服务端，允许通过本机 `receive.allow` UUID 证明的订阅方直连自己（路径 C） | — |
+| `websocket.client.direct.rules` | 本机入口规则 `{listen, forward: {email, tag}, via}`。`via` 留空走 QUIC 直连，填 VPS 的 email 走该 VPS 的 QUIC 盲中继，保留值 `relay` 走服务端 WebSocket TCP（不回落到 QUIC/UDP）。`listen` 可用 `tcp://`（默认）、`udp://` 或 `both://`；`via: relay` 拒绝后两种。`forward.tag` 选择目标订阅方的 `forward[]` 规则，不是端口号 | — |
 | `websocket.client.direct.encrypt` | `true` 时打洞控制包额外 AES-256-GCM 加密，防运营商按明文特征丢包；默认 `false`，对 `direct.rules[]` 与 `-send`/`-recv` 同时生效 | — |
 | `websocket.client.direct.portmap` | `true` 时直连候选收集尝试 UPnP/PCP/NAT-PMP 端口映射；默认 `false` | — |
 | `websocket.client.direct.punchFirst` | `true` 声明本机在受限 CGNAT 后、主动直连时须先发首包（让对端接受方推迟打洞）；家宽连公网/云主机不通时设 | — |

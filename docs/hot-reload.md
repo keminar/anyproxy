@@ -31,6 +31,7 @@ inode 变化会导致 watch 失效）。短时间多次事件用 200ms 防抖合
 | `tun.blockQUIC` | `utils/dnsutil/dns.go`（新的 DNS 查询起生效） |
 | `websocket.server.users`（含每条的 `disable`） / `allowIP` | `nat/conn.go`（**新接入连接**的鉴权时实时读，`LookupUser` 按 user 查 `users`；已连接不变，改/停用某账号只影响它之后的新连接） |
 | `websocket.client.user` / `pass` / `host` / `email` / `subscribe`（含 `clients[]` 数组内同名字段） | `nat/handler.go` 的 `liveAuthCfg`（**下次重连时**生效；`clients[]` 按下标定位对应条目，重载后**数组顺序不要变**，否则可能读到别的 server 的账号） |
+| `websocket.client.receive`（含 `clients[].receive`） | `nat/handler.go` 的 `livePeerReceive`：已运行目标上的新 QUIC TCP/UDP/文件及 WebSocket TCP/文件/WOL 流读取当前策略；已建立的流不受影响。 |
 
 ## 不支持热加载（启动时确定，需重启）
 

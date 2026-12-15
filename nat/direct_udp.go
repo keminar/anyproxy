@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -53,7 +54,12 @@ type directConn struct {
 	peer *directPeer
 	conn *quic.Conn
 
+	authMu sync.Mutex
 	authed atomic.Bool
+	// Immutable once authed is published.
+	rosterClient          *Client
+	email                 string
+	credentialFingerprint [32]byte
 	// tag 是 authorize() 校验 token 时顺带记下的转发规则标识, 只在 authed 变 true
 	// 之前写入、之后只读——靠 authed 这个 atomic.Bool 的 store/load 提供的先后关系
 	// 保证可见性, 不需要额外加锁(与 dc.authed 的用法一致: 别处也都是先看 authed
@@ -79,29 +85,47 @@ type directUDPTarget struct {
 	conn *net.UDPConn
 }
 
-// authorize 连接级鉴权。首条 stream 必须出示服务端提前经打洞消息交给我们的一次性凭证;
-// 通过后这条连接即被标记为已认证, 后续 stream 可不带凭证, datagram 也随之放行。
-//
-// 中继连接(凭证登记时标了 relay)多一步: token 只证明"经 B 牵线", 而 VPS 不可信, 所以在同一条
-// 首条流上再做一次 uuid 挑战-应答, 确认对面确是 receive.allow 里允许的那个 A(见
-// direct_relay_auth.go)。直连不走这步, 行为与之前完全一致。
+// authorize establishes the connection identity, not permission to open an
+// application flow. Publish the identity only after successful UUID proof.
 func (dc *directConn) authorize(stream *quic.Stream, head directStreamHead) error {
-	if dc.authed.Load() {
+	alreadyAuthenticated := func() error {
+		if head.Kind == directStreamAuth {
+			return errors.New("duplicate authentication stream")
+		}
 		return nil
+	}
+	if dc.authed.Load() {
+		return alreadyAuthenticated()
+	}
+	if head.Kind != directStreamAuth {
+		return errors.New("QUIC UUID proof is required before application streams")
+	}
+	dc.authMu.Lock()
+	defer dc.authMu.Unlock()
+	if dc.authed.Load() {
+		return alreadyAuthenticated()
 	}
 	e, ok := dc.peer.tokens.take(head.Token)
 	if !ok {
 		return errors.New("token invalid or expired")
 	}
-	if e.tag != head.Tag {
-		return fmt.Errorf("token was issued for tag %q but stream asks for %q", e.tag, head.Tag)
+	if e.tag != head.Tag || e.email == "" || e.client == nil || e.client != dc.peer.client() || e.client.isClosed() {
+		return errors.New("invalid authentication handoff")
 	}
-	if e.relay {
-		if err := verifyRelayPeer(stream, dc.peer.cfg.Receive, e.email, dc.peer.fingerprint); err != nil {
-			return err
-		}
+	binding, err := directProofBinding(dc.conn)
+	if err != nil {
+		return err
 	}
-	dc.tag = e.tag // 必须在 Store(true) 之前写, 靠 authed 的 store/load 提供可见性
+	uuid, err := verifyPeerCredential(stream, dc.peer.receiveFor(e.client), e.email, binding)
+	if err != nil {
+		return err
+	}
+	dc.rosterClient, dc.email, dc.tag = e.client, e.email, e.tag
+	dc.credentialFingerprint = directCredentialFingerprint(uuid)
+	// Reject a credential removed or rotated while the challenge was in flight.
+	if _, _, err := dc.currentSender(); err != nil {
+		return err
+	}
 	dc.authed.Store(true)
 	return nil
 }
@@ -117,21 +141,21 @@ func (dc *directConn) receiveDatagrams() {
 		}
 		sessionID, payload, err := parseDatagram(msg)
 		if err != nil {
-			d.logf("datagram from %s: %v", remote, err)
+			d.debugf("datagram from %s: %v", remote, err)
 			continue
 		}
 		// datagram 不做逐包鉴权, 但连接必须先经首条 stream 认证过。
 		if !dc.authed.Load() {
-			d.logf("datagram from %s before the connection was authenticated, dropped", remote)
+			d.debugf("datagram from %s before the connection was authenticated, dropped", remote)
 			continue
 		}
 		target, err := dc.udpTarget(sessionID)
 		if err != nil {
-			d.logf("datagram from %s: %v", remote, err)
+			d.debugf("datagram from %s: %v", remote, err)
 			continue
 		}
 		if _, err := target.conn.Write(payload); err != nil {
-			d.logf("udp forward to target failed: %v", err)
+			d.debugf("udp forward to target failed: %v", err)
 			continue
 		}
 		dc.traffic.addUp(len(payload))
@@ -141,6 +165,9 @@ func (dc *directConn) receiveDatagrams() {
 // udpTarget 取(或新建)某个会话到内网目标的 UDP socket。新建时同样要过 forward 白名单——
 // 用的是 authorize() 时已经校验过 token 的 dc.tag, 这条连接上所有会话都落到同一个目标。
 func (dc *directConn) udpTarget(sessionID uint32) (*directUDPTarget, error) {
+	if !dc.authed.Load() {
+		return nil, errors.New("QUIC UUID proof is required before UDP associations")
+	}
 	dc.udpMu.Lock()
 	defer dc.udpMu.Unlock()
 	if dc.udpClosed {
@@ -151,6 +178,12 @@ func (dc *directConn) udpTarget(sessionID uint32) (*directUDPTarget, error) {
 	}
 	if t, ok := dc.udpSessions[sessionID]; ok {
 		return t, nil
+	}
+	if dc.tag == directFileTag {
+		return nil, errors.New("file-only authorization cannot open a UDP association")
+	}
+	if _, _, err := dc.currentSender(); err != nil {
+		return nil, err
 	}
 	// 与 TCP 通路共用同一张白名单。
 	addr, ok := dc.peer.forward[dc.tag]
@@ -168,7 +201,7 @@ func (dc *directConn) udpTarget(sessionID uint32) (*directUDPTarget, error) {
 	}
 	t := &directUDPTarget{conn: conn}
 	dc.udpSessions[sessionID] = t
-	dc.peer.logf("udp session %d -> %s (tag %q)", sessionID, addr, dc.tag)
+	dc.peer.debugf("udp session %d -> %s (tag %q)", sessionID, addr, dc.tag)
 	go dc.pumpTargetReplies(sessionID, t)
 	return t, nil
 }
@@ -192,7 +225,7 @@ func (dc *directConn) pumpTargetReplies(sessionID uint32, t *directUDPTarget) {
 			return
 		}
 		if err := sendDatagram(dc.conn, sessionID, buf[:n]); err != nil {
-			dc.peer.logf("udp reply for session %d dropped: %v", sessionID, err)
+			dc.peer.debugf("udp reply for session %d dropped: %v", sessionID, err)
 			continue
 		}
 		dc.traffic.addDown(n)
@@ -226,7 +259,7 @@ func (dc *directConn) logUDPTraffic(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			dc.peer.logf("udp from %s: up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
+			dc.peer.debugf("udp from %s: up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
 				dc.conn.RemoteAddr(), snap.UpBytes, snap.UpPkts, snap.UpRate, snap.DownBytes, snap.DownPkts, snap.DownRate)
 		}
 	}
@@ -237,9 +270,10 @@ func (dc *directConn) logUDPTraffic(ctx context.Context) {
 // directUDPEntry A 侧一条 UDP 入口监听的状态。用户的每个源地址算一个会话, 用一个
 // sessionID 在 QUIC datagram 里区分。
 type directUDPEntry struct {
-	peer *directPeer
-	rule conf.ClientDirect
-	conn *net.UDPConn
+	peer    *directPeer
+	rule    conf.ClientDirect
+	conn    *net.UDPConn
+	allowIP entryIPAllowlist
 
 	// 累计流量 + 瞬时速率。TCP 那条路每条连接关闭时会打 up/down 汇总, UDP 没有
 	// "关闭"事件, 只能累计后按周期汇报 —— 排查"RDP 到底有没有走 UDP 通道、走多快"
@@ -254,7 +288,7 @@ type directUDPEntry struct {
 }
 
 // listenUDPEntry 起 UDP 入口。与 TCP 入口一样, 只在进程启动时起一次。
-func (d *directPeer) listenUDPEntry(r conf.ClientDirect) {
+func (d *directPeer) listenUDPEntry(r conf.ClientDirect, allowIP entryIPAllowlist) {
 	addr, err := net.ResolveUDPAddr("udp", r.Addr())
 	if err != nil {
 		d.logf("direct udp entry %s: resolve failed: %v", r.Listen, err)
@@ -269,15 +303,17 @@ func (d *directPeer) listenUDPEntry(r conf.ClientDirect) {
 		d.logf("direct udp entry listen %s failed: %v", r.Listen, err)
 		return
 	}
+	allowIP.warnIfOpen("udp", conn.LocalAddr().(*net.UDPAddr).IP)
 	e := &directUDPEntry{
 		peer:     d,
 		rule:     r,
 		conn:     conn,
+		allowIP:  allowIP,
 		byAddr:   make(map[string]uint32),
 		byID:     make(map[uint32]*net.UDPAddr),
 		lastSeen: make(map[uint32]time.Time),
 	}
-	d.logf("direct udp entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
+	d.logf("direct udp entry listening on %s", r.Listen)
 	go e.run()
 }
 
@@ -290,37 +326,46 @@ func (e *directUDPEntry) run() {
 // 现成的连接, 不必把 websocket 信令也搭起来。
 func (e *directUDPEntry) pump(getSession func() (*directSession, error)) {
 	buf := make([]byte, directUDPBuf)
+	var deniedLog entryIPDeniedLog
 	for {
 		n, from, err := e.conn.ReadFromUDP(buf)
 		if err != nil {
 			e.peer.logf("direct udp entry %s read: %v", e.rule.Listen, err)
 			return
 		}
-		sessionID := e.sessionFor(from)
+		source := from.AddrPort()
+		if !e.allowIP.allows(source.Addr()) {
+			deniedLog.denied("udp", source.Addr())
+			continue
+		}
+		sessionID, created := e.sessionFor(from)
+		if created {
+			log.Printf("nat direct entry accept: protocol=udp session=%d", sessionID)
+		}
 		sess, err := getSession()
 		if err != nil {
-			e.peer.logf("direct udp entry %s: %v", e.rule.Listen, err)
+			e.peer.debugf("direct udp entry %s: %v", e.rule.Listen, err)
 			continue
 		}
 		// UDP 没有"连接"可计数, 靠每个包刷新使用时间, 否则正在跑 UDP 的连接会被空闲回收误杀。
 		sess.touch()
 		if err := sendDatagram(sess.conn, sessionID, buf[:n]); err != nil {
-			e.peer.logf("direct udp entry %s: send failed: %v", e.rule.Listen, err)
+			e.peer.debugf("direct udp entry %s: send failed: %v", e.rule.Listen, err)
 			continue
 		}
 		e.traffic.addUp(n)
 	}
 }
 
-// sessionFor 给用户源地址分配(或复用)一个 sessionID。
-func (e *directUDPEntry) sessionFor(from *net.UDPAddr) uint32 {
+// sessionFor 给用户源地址分配(或复用)一个 sessionID，并报告是否新建会话。
+func (e *directUDPEntry) sessionFor(from *net.UDPAddr) (uint32, bool) {
 	key := from.String()
 	now := time.Now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if id, ok := e.byAddr[key]; ok {
 		e.lastSeen[id] = now
-		return id
+		return id, false
 	}
 	// 顺带回收空闲会话, 免得表随源地址无限增长。
 	for id, seen := range e.lastSeen {
@@ -337,7 +382,7 @@ func (e *directUDPEntry) sessionFor(from *net.UDPAddr) uint32 {
 	e.byAddr[key] = id
 	e.byID[id] = from
 	e.lastSeen[id] = now
-	return id
+	return id, true
 }
 
 // stats 返回累计流量, 供周期汇报。
@@ -385,7 +430,7 @@ func (e *directUDPEntry) deliver(sessionID uint32, payload []byte) {
 		return // 会话已回收, 丢弃
 	}
 	if _, err := e.conn.WriteToUDP(payload, addr); err != nil {
-		e.peer.logf("direct udp entry %s: reply to %s failed: %v", e.rule.Listen, addr, err)
+		e.peer.debugf("direct udp entry %s: reply to %s failed: %v", e.rule.Listen, addr, err)
 		return
 	}
 	e.traffic.addDown(len(payload))

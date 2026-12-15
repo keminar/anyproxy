@@ -137,7 +137,7 @@ func TestClientIPOf(t *testing.T) {
 			}
 			if !tc.allowed {
 				w := httptest.NewRecorder()
-				serveWs(nil, w, r)
+				serveWs(nil, nil, w, r)
 				if w.Code != http.StatusForbidden {
 					t.Fatalf("serveWs status = %d, want %d", w.Code, http.StatusForbidden)
 				}
@@ -198,7 +198,7 @@ func TestServeWsDynamicCredentials(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)
 				// 只跑鉴权阶段，客户端不会发送订阅帧。
-				serveWs(nil, w, r)
+				serveWs(nil, nil, w, r)
 			}))
 			defer srv.Close()
 			c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)

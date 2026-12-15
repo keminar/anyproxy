@@ -11,7 +11,7 @@
 | `-ws-listen` | websocket 监听地址端口（内网穿透服务端） | `websocket.server.listen` | 命令行 > 配置 |
 | `-daemon` | 后台守护进程运行（fork 子进程，父进程退出） | — | — |
 | `-debug` | 调试级别 `0/1/2/3`，越大日志越详细 | — | — |
-| `-pprof` | pprof 端口，留空关闭；浏览器访问 `http://<port>/debug/pprof/` | — | — |
+| `-pprof` | 独立的 pprof 监听，留空关闭；`-pprof 5001` 默认监听 `127.0.0.1:5001`，访问 `http://127.0.0.1:5001/debug/pprof/` | — | — |
 | `-genconf` | 生成一份带注释的配置模板后退出（新机器上没有配置、不知道格式时用）：内容按 `-mode` 裁剪，输出路径取 `-c`（默认**程序目录**下 `conf/router.yaml`，写 `-` 则打到标准输出）；**已存在的文件不覆盖**，同时会建出默认日志目录 | — | — |
 | `-geo-extract` | 从 `.dat` 提取类别成小文件后退出，配 `-geo-in`/`-geo-cat`/`-geo-out`（见 [geo.md](geo.md)） | — | — |
 | `-geo-in` / `-geo-cat` / `-geo-out` | geo-extract 的源 `.dat` / 类别(逗号分隔) / 输出路径 | — | — |

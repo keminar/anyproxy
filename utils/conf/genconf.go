@@ -433,7 +433,7 @@ func genWebsocketClient() string {
     forward:
     #  - tag: ssh
     #    target: 127.0.0.1:22
-    # QUIC 直连(数据不经服务端)与盲转发中继相关的全部配置, 都挂在这一个块下
+    # QUIC direct / VPS blind relay / WebSocket TCP relay
     direct:
       # 允许别的订阅方 QUIC 直连本机, 监听按需起, 平时不占端口
       accept: false
@@ -441,10 +441,16 @@ func genWebsocketClient() string {
       # listen 可加协议前缀 tcp://(默认, 可不写) / udp:// / both://, both 适合 RDP(TCP 3389 + UDP 3389)
       rules:
       #  - listen: "both://:13389"
+      #    allowIP: ["127.0.0.1", "::1", "192.168.1.0/24"] # 可选: 限制访问此监听的 TCP/UDP 源 IP，支持 IPv4/IPv6/CIDR；不填或 [] 不限制
       #    forward:
       #      email: someone@example.com
       #      tag: rdp         # 选对方 forward[] 里哪条规则, 不是内网目标端口; 对方没配这个 tag 就拒绝(白名单), 别人不能靠瞎填 tag 探到对方的其它转发目标
       #    via: relay-vps     # 可选: 经这个 email 对应的公网 VPS(需开 direct.relay)盲转发中继, 打洞直连打不通时用
+      #  - listen: "127.0.0.1:12222"
+      #    forward:
+      #      email: someone@example.com
+      #      tag: ssh
+      #    via: relay         # WebSocket TCP only; no QUIC/UDP fallback. Target requires direct.accept and receive.allow.
       # 直连(QUIC)默认吃 quic-go 对 UDP 的批量收发/ECN 优化; 极少数机器上(常见于某些
       # 网卡驱动/虚拟网卡)这条优化本身会导致丢包、拥塞窗口涨不起来, 症状是直连传输
       # 明显偏慢且丢包率异常高。不配则跟随命令行 -direct-plain-udp 的全局默认值,

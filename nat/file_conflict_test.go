@@ -750,12 +750,12 @@ func TestChunkedOverwrite(t *testing.T) {
 			t.Fatalf("transport: %v", terr)
 		}
 		const token = "test-token-chunk-overwrite"
-		c.tokens.put(token, directFileTag)
-		sess, terr := a.connectPeer(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
+		issueTestProofToken(c, token, directFileTag, a.cfg.Email)
+		sess, terr := a.dialQUIC(tr, "c@example.com", peerEndpoint(c), c.fingerprint)
 		if terr != nil {
 			t.Fatalf("connect: %v", terr)
 		}
-		if terr := a.authenticateSession(sess, token, directFileTag, false, ""); terr != nil {
+		if terr := a.authenticateSession(sess, token, directFileTag); terr != nil {
 			t.Fatalf("authenticate: %v", terr)
 		}
 		items, _ := collectFiles([]string{srcPath})

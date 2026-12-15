@@ -85,7 +85,7 @@ func loadOrCreateUUID(configPath string) (string, error) {
 				return id, nil
 			}
 			hideFile(path)
-			log.Printf("moved the uuid state file %s -> %s (hidden; websocket.client.uuid unchanged: %s)", legacy, path, id)
+			log.Printf("moved the uuid state file %s -> %s (identity unchanged)", legacy, path)
 			return id, nil
 		}
 	}
@@ -100,7 +100,7 @@ func loadOrCreateUUID(configPath string) (string, error) {
 		return "", fmt.Errorf("persist websocket.client.uuid to %s: %w", path, err)
 	}
 	hideFile(path)
-	log.Printf("generated a new websocket.client.uuid: %s (saved to %s; copy it into the peer's websocket.client.receive.allow)", id, path)
+	log.Printf("generated a new websocket.client.uuid; read it securely from %s", path)
 	return id, nil
 }
 
@@ -116,7 +116,7 @@ func readUUIDFile(path string) (string, bool) {
 		return "", false
 	}
 	if !IsValidUUID(id) {
-		log.Printf("uuid state file %s content %q is not a valid uuid, regenerating", path, id)
+		log.Printf("uuid state file %s is invalid, regenerating", path)
 		return "", false
 	}
 	return id, true

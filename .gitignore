@@ -17,3 +17,6 @@ tunnel/logs/
 dev/null
 anyproxy.exe
 dist.tar
+
+# Local identity credentials (current and legacy)
+*.uuid

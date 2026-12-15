@@ -336,7 +336,7 @@ const closeGrace = 3 * time.Second
 
 func (s *oneShotSender) close() {
 	if s.client != nil {
-		s.client.hub.unregister <- s.client
+		s.client.hub.Unregister(s.client)
 	}
 	if s.writeDone != nil {
 		select {
@@ -365,7 +365,6 @@ func dialSender(cfg conf.WsClient, tag string) (*oneShotSender, error) {
 	}
 
 	hub := newHub()
-	go hub.run()
 	bridge := newBridgeHub()
 	go bridge.run()
 
@@ -402,9 +401,15 @@ func dialSender(cfg conf.WsClient, tag string) (*oneShotSender, error) {
 	s.peer.quiet = true
 	s.client = &Client{hub: hub, conn: ws, send: make(chan *Message, SEND_CHAN_LEN), bridge: bridge,
 		tag: tag, receive: cfg.Receive, uuid: cfg.UUID, quiet: true}
+	// A temporary sender can receive an OPEN if the broker resolves our email
+	// to this carrier. Never authorize it against the startup roster.
+	profile := &wsClientConn{cfg: cfg}
+	identity := &Client{Email: cfg.Email, peerHost: cfg.Host}
+	liveReceive := func(*Client) conf.ClientReceive { return profile.livePeerReceive(identity) }
+	s.client.liveReceive, s.peer.liveReceive = liveReceive, liveReceive
 	s.client.setDirectPeer(s.peer)
 	s.peer.setClient(s.client)
-	hub.register <- s.client
+	hub.Register(s.client)
 	s.writeDone = make(chan struct{})
 	go func() {
 		s.client.writePump()
