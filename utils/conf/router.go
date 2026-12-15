@@ -537,7 +537,7 @@ type ServerUser struct {
 	//
 	// 相比密码的两个好处: 鉴权走挑战-应答, 不依赖两端时钟同步(密码方案的 token 带
 	// 时间戳, 时差超限即连不上); 服务端只存公钥, 配置泄露也无法用于登录。
-	Key     string `yaml:"key"`
+	Key string `yaml:"key"`
 	// Keys 是同一账号可用的**多把** Ed25519 公钥(base64)。它只由程序注入
 	// (cloudme-broker 从库里取"这个用户登记过的全部钥匙"), 不从 yaml 读: 配置
 	// 文件表达的是"这个文件里写死的一把", 而动态鉴权模式下钥匙是活的, 随时
@@ -551,9 +551,9 @@ type ServerUser struct {
 
 // WsServer 服务端(tunnel侧)websocket配置。配了 server.listen 才起服务。
 type WsServer struct {
-	Listen  string          `yaml:"listen"`  //websocket 监听地址
-	Users   []ServerUser    `yaml:"users"`   //鉴权账号数组, 每条 {user, pass, disable}, 不同订阅方各用各的账号
-	AllowIP []string        `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 同时约束 WebSocket 订阅方与裸 TCP 转发入口(forward.listen)
+	Listen  string       `yaml:"listen"`  //websocket 监听地址
+	Users   []ServerUser `yaml:"users"`   //鉴权账号数组, 每条 {user, pass, disable}, 不同订阅方各用各的账号
+	AllowIP []string     `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 同时约束 WebSocket 订阅方与裸 TCP 转发入口(forward.listen)
 	// 可信反向代理(CIDR/单IP): server 挂在 nginx 等代理后面时配置它, 此时客户端 IP
 	// 取代理覆盖写入的 X-Real-IP 头(nginx: proxy_set_header X-Real-IP $remote_addr;),
 	// allowIP 白名单与 Client.RemoteIP 都以该 IP 为准。启用白名单时，可信代理必须
@@ -871,6 +871,18 @@ func validateRouterPolicyShape(data []byte) error {
 		AllowIP []string `yaml:"allowIP"`
 		Extra   fields   `yaml:",inline"`
 	}
+	type entryPolicy struct {
+		AllowIP []string `yaml:"allowIP"`
+		Extra   fields   `yaml:",inline"`
+	}
+	type directPolicy struct {
+		Rules []entryPolicy `yaml:"rules"`
+		Extra fields        `yaml:",inline"`
+	}
+	type clientPolicy struct {
+		Direct directPolicy `yaml:"direct"`
+		Extra  fields       `yaml:",inline"`
+	}
 	var policy struct {
 		AllowIP []string     `yaml:"allowIP"`
 		Hosts   []hostPolicy `yaml:"hosts"`
@@ -881,7 +893,9 @@ func validateRouterPolicyShape(data []byte) error {
 			Extra     fields `yaml:",inline"`
 		} `yaml:"default"`
 		Websocket struct {
-			Server struct {
+			Client  clientPolicy   `yaml:"client"`
+			Clients []clientPolicy `yaml:"clients"`
+			Server  struct {
 				AllowIP        []string `yaml:"allowIP"`
 				TrustedProxies []string `yaml:"trustedProxies"`
 				Extra          fields   `yaml:",inline"`
@@ -909,8 +923,26 @@ func validateRouterPolicyShape(data []byte) error {
 	if err := checkCase(policy.Default.Extra, "default.", "match", "target", "tcpTarget"); err != nil {
 		return err
 	}
-	if err := checkCase(policy.Websocket.Extra, "websocket.", "server"); err != nil {
+	if err := checkCase(policy.Websocket.Extra, "websocket.", "server", "client", "clients"); err != nil {
 		return err
+	}
+	clients := append([]clientPolicy{policy.Websocket.Client}, policy.Websocket.Clients...)
+	for i, client := range clients {
+		path := "websocket.client."
+		if i > 0 {
+			path = fmt.Sprintf("websocket.clients[%d].", i-1)
+		}
+		if err := checkCase(client.Extra, path, "direct"); err != nil {
+			return err
+		}
+		if err := checkCase(client.Direct.Extra, path+"direct.", "rules"); err != nil {
+			return err
+		}
+		for j, rule := range client.Direct.Rules {
+			if err := checkCase(rule.Extra, fmt.Sprintf("%sdirect.rules[%d].", path, j), "allowIP"); err != nil {
+				return err
+			}
+		}
 	}
 	if err := checkCase(policy.Websocket.Server.Extra, "websocket.server.", "allowIP", "trustedProxies"); err != nil {
 		return err
@@ -943,6 +975,18 @@ func (r *Router) validateACLs() error {
 	}
 	if err := validateIPs("websocket.server.trustedProxies", r.Websocket.Server.TrustedProxies); err != nil {
 		return err
+	}
+	clients := append([]WsClient{r.Websocket.Client}, r.Websocket.Clients...)
+	for i, client := range clients {
+		path := "websocket.client"
+		if i > 0 {
+			path = fmt.Sprintf("websocket.clients[%d]", i-1)
+		}
+		for j, rule := range client.Direct.Rules {
+			if err := validateIPs(fmt.Sprintf("%s.direct.rules[%d].allowIP", path, j), rule.AllowIP); err != nil {
+				return err
+			}
+		}
 	}
 	validMatch := func(match string) bool {
 		return match == "" || match == "equal" || match == "contain"

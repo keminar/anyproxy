@@ -1,11 +1,65 @@
 package conf
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestDirectEntryACLRejectsMalformedConfig(t *testing.T) {
+	previous := RouterConfig()
+	t.Cleanup(func() { SetRouterConfig(previous) })
+	for _, profile := range []string{"client", "clients"} {
+		t.Run(profile, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "router.yaml")
+			config := func(field string) string {
+				body := "direct:\n  rules:\n    - listen: '0.0.0.0:2222'\n      forward: {email: target@example.com, tag: ssh}\n      " + field + "\n"
+				if profile == "clients" {
+					body = "- " + strings.ReplaceAll(strings.TrimSuffix(body, "\n"), "\n", "\n  ") + "\n"
+				}
+				return "websocket:\n  " + profile + ":\n    " + strings.ReplaceAll(strings.TrimSuffix(body, "\n"), "\n", "\n    ") + "\n"
+			}
+			write := func(field string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(config(field)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("allowIP: [192.168.0.0/16]")
+			if err := reloadRouterConfig(path); err != nil {
+				t.Fatal(err)
+			}
+			valid := RouterConfig()
+			for i, field := range []string{
+				"allowIP: {cidr: 192.168.0.0/16}",
+				"allowIP: 192.168.0.0/16",
+				"allowIP: [invalid-CIDR]",
+				"allowIp: [192.168.0.0/16]",
+				"allowIP: []\n      allowIP: [192.168.0.0/16]",
+			} {
+				t.Run(fmt.Sprint(i), func(t *testing.T) {
+					write(field)
+					if _, err := LoadRouterConfig(path); err == nil {
+						t.Fatal("malformed ACL accepted at startup")
+					}
+					if err := reloadRouterConfig(path); err == nil {
+						t.Fatal("malformed ACL accepted on reload")
+					}
+					if RouterConfig() != valid {
+						t.Fatal("rejected reload replaced valid policy")
+					}
+				})
+			}
+			write("allowIP: []")
+			if err := reloadRouterConfig(path); err != nil {
+				t.Fatalf("explicit unrestricted ACL: %v", err)
+			}
+		})
+	}
+}
 
 // TestNotifyReloadOnAtomicSave 验证「写临时文件再 rename 覆盖」的原子保存(Linux 上
 // vim/VSCode/sed -i 的默认行为)能触发配置重载。旧实现直接 watch 文件, rename 会替换

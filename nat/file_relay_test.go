@@ -56,6 +56,14 @@ func fileRelayTestServer(t *testing.T, users []conf.ServerUser) string {
 // 发起中继传输的一方(A)必须非空, 否则 sendFileViaRelay 会直接拒绝。
 func fileRelayTestClient(t *testing.T, connect, user, pass, email, uuid string, receive conf.ClientReceive) *oneShotSender {
 	t.Helper()
+	previous := conf.RouterConfig()
+	next := *previous
+	// Production clients resolve each new flow against the published roster.
+	profiles := append([]conf.WsClient(nil), previous.Websocket.ClientList()...)
+	profiles = append(profiles, conf.WsClient{Connect: connect, User: user, Pass: pass, Email: email, UUID: uuid, Receive: receive})
+	next.Websocket.Clients = profiles
+	conf.SetRouterConfig(&next)
+	t.Cleanup(func() { conf.SetRouterConfig(previous) })
 	s, err := dialSender(conf.WsClient{Connect: connect, User: user, Pass: pass, Email: email, UUID: uuid, Receive: receive}, "test")
 	if err != nil {
 		t.Fatalf("dial %s: %v", email, err)
@@ -494,7 +502,9 @@ func TestFileRelayForwardMarksRouteReadyRegardlessOfDirection(t *testing.T) {
 	defer fileRelay.drop(route)
 
 	// C(route.c.client) 回 ready——真实场景里唯一会发生的方向。
-	fileRelay.forward(c, &Message{ID: 2, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY})
+	aHub.Register(a)
+	cHub.Register(c)
+	fileRelay.forward(c, &Message{ID: 2, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY, Body: []byte("{}")})
 
 	fileRelay.mu.Lock()
 	ready := route.ready

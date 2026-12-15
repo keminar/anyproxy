@@ -274,7 +274,7 @@ func TestDirectRejectReportsReason(t *testing.T) {
 		want string
 	}{
 		{"unmapped-tag", "authorized tag"}, // 连接已认证, 数据流不必再带 token/tag 白名单外的 tag
-		{"echo", "dial"},                      // tag 映射了, 但目标拨不通
+		{"echo", "dial"},                   // tag 映射了, 但目标拨不通
 	}
 	for _, tc := range cases {
 		_, err := a.openDataStream(sess, tc.tag)
@@ -378,6 +378,7 @@ func TestDirectParallelStreams(t *testing.T) {
 
 	// 之后的会话都不带凭证, 复用这条已认证的连接。
 	const n = 8
+	a.putSession("c@example.com", sess)
 	var wg sync.WaitGroup
 	errs := make(chan error, n)
 	for i := 0; i < n; i++ {
