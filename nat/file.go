@@ -1138,7 +1138,19 @@ func sendFileOverRange(conn fileConn, it fileItem, offset, length int64, tid str
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	// closeFile 显式关闭源文件, 并在提前返回时由 defer 兜底。读完后要在发尾帧之前
+	// 立刻关闭(见下方调用处): 取件方向(source 在被取的一侧)时本函数跑在对端的后台
+	// goroutine 里, 收完的一方不等待本端收尾就返回了; 句柄留到函数退出才关, 在
+	// Windows 上会让随后的删除/改名(如测试的 TempDir 清理)偶发报"文件正被占用"。
+	fileClosed := false
+	closeFile := func() error {
+		if fileClosed {
+			return nil
+		}
+		fileClosed = true
+		return f.Close()
+	}
+	defer closeFile()
 	if offset > 0 {
 		if _, err := f.Seek(offset, io.SeekStart); err != nil {
 			return "", fmt.Errorf("seek to %d: %w", offset, err)
@@ -1195,6 +1207,12 @@ func sendFileOverRange(conn fileConn, it fileItem, offset, length int64, tid str
 	if sent != length {
 		// 传输途中文件被改小了。继续发下去收端只会校验失败, 不如当场说清楚。
 		return "", fmt.Errorf("file shrank while sending: sent %d of %d bytes", sent, length)
+	}
+	// 源文件已经读完, 不必等对端回执: 先关句柄再发尾帧。收端只有收到尾帧才可能
+	// 返回成功, 因此保证"对端看到传输完成"时本端的文件句柄已经释放(见 closeFile
+	// 的注释)。
+	if err := closeFile(); err != nil {
+		return "", fmt.Errorf("close source: %w", err)
 	}
 	var fullSum string
 	if offset > 0 {
