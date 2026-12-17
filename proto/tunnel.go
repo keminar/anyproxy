@@ -947,6 +947,12 @@ func (s *tunnel) isAllowedWithConfig(cfg *conf.Router, allows []string) (string,
 	if config.TUNSelfIP != "" && s.inboundIP == config.TUNSelfIP {
 		return "", true
 	}
+	// Linux OUTPUT REDIRECT can preserve a physical-interface source address.
+	// Trust exact local interface addresses for both redirected and explicit
+	// proxy connections, without exempting other hosts on the same subnet.
+	if isLocalInterfaceSource(s.inboundIP) {
+		return "", true
+	}
 
 	if len(allows) == 0 && len(cfg.AllowIP) == 0 {
 		// 安全默认(2026-12): 白名单为空时不再全放行——等价于把代理入口对公网裸奔,
@@ -972,7 +978,7 @@ var allowIPEmptyDenyHintOnce sync.Once
 
 func allowIPEmptyDenyHint() {
 	allowIPEmptyDenyHintOnce.Do(func() {
-		log.Println("allowIP is empty: only local sources are permitted (loopback/TUN self IP); non-local sources are rejected. If LAN/public access is intended, set allowIP (CIDR) in router.yaml")
+		log.Println("allowIP is empty: only local sources are permitted (loopback/TUN self IP, plus exact local interface IPs on Linux); non-local sources are rejected. If LAN/public access is intended, set allowIP (CIDR) in router.yaml")
 	})
 }
 

@@ -20,7 +20,7 @@ anyproxy 内置一套基于 websocket 长连接的内网穿透：**内网侧主�
 ## 只暴露一个端口：订阅端经 B 自己的代理连 B 的 websocket.server
 
 服务端（B）正常情况下要单独暴露 `websocket.server.listen` 这个端口。但 B 本来就已经
-公开了自己的核心代理端口（`listen`/`-l`，默认 `:3000`）——而这个代理本身就能
+公开了自己的核心代理端口（`listen`/`-l`，需显式绑公网/内网地址；默认只绑 `127.0.0.1:3000` 本机回环，且空白名单仅放行本机来源，走这条路径必须在服务端显式配 `listen`、`allowIP`）——而这个代理本身就能
 CONNECT/SOCKS5 到任意目标，包括 B 自己的回环地址。于是可以让订阅端改为「先连 B 已
 经暴露的代理端口，再由这个代理转一手连到 B 本机没有对外暴露的 `websocket.server`」，
 B 就只需要留一个公网端口：
@@ -679,7 +679,7 @@ websocket:
         disable: true   # 临时停用该账号: 鉴权直接拒绝, 不用删配置/改密码
 ```
 
-每个账号是**密码或密钥二选一**（两个都配时用密钥），见下节。订阅端各自在自己的 `websocket.client.user`/`pass`（或 `clients[].user`/`pass`）填对应账号即可，鉴权时服务端按订阅端发来的 `user` 查 `users` 里对应的账号信息算 token（`nat/conn.go` 的 `serveWs` 调用 `utils/conf/router.go` 的 `WsServer.LookupUser`）。
+每个账号是**密码或密钥二选一**（两个都配时用密钥），见下节。**pass 已弃用**（2026-12 起，明文 ws 上的 md5 token 可被嗅探、时间窗口内可重放，服务端还存着可登录的密码），新账号一律推荐 key（`anyproxy -genkey`），存量账号迁移后删除 pass；迁移期间服务端启动日志会对仍用 pass 的账号打弃用警告。订阅端各自在自己的 `websocket.client.user`/`pass`（或 `clients[].user`/`pass`）填对应账号即可，鉴权时服务端按订阅端发来的 `user` 查 `users` 里对应的账号信息算 token（`nat/conn.go` 的 `serveWs` 调用 `utils/conf/router.go` 的 `WsServer.LookupUser`）。
 
 **密码强度**：`pass` 至少 18 位、英文字母和数字都要有。不达标（含没配 `pass` 又没配 `key`）的账号在配置加载时会被自动置为 `disable`，不会悄悄放行一个弱密码/空密码账号——服务端日志会打一行说明是哪个账号、为什么被停用。这条校验只在服务端做，订阅端不判断（`websocket.client(s).pass` 弱不弱，订阅端照样会拿去发起连接），这样新版本订阅端也能照常连尚未升级的旧服务端（或者密码还没改达标的账号），不会因为本地这关先拒了就白白拨不出去——服务端这一关本来就够了。改用 `key` 走密钥挑战-应答的账号不受这条限制。
 

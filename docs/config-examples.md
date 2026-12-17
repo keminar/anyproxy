@@ -11,7 +11,7 @@
 本机所有 TCP 流量经 TUN 接管，转发到一个上级 socks5（或 tunnel/http）。三平台通用骨架：
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 log:
   dir: ./logs/
 
@@ -45,7 +45,7 @@ tun:
 大部分直连、少数域名走代理、个别禁止。不开 TUN 时用系统代理/浏览器指向 `:3000`；开 TUN 时同样生效。
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 default:
   target: auto          # 默认：本地能连就本地，不能连转远程
   tcpTarget: remote
@@ -148,7 +148,7 @@ tun:
 用 iptables 把本机流量重定向到 anyproxy，比 TUN 更适合服务器：
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 default:
   target: auto
   tcpTarget: remote

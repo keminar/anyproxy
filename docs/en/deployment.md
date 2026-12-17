@@ -45,6 +45,15 @@ kill -HUP <pid>
 
 ## Linux iptables global proxy
 
+On Linux, the proxy trusts loopback sources and TCP peer IPs that exactly match a
+current local interface address. `OUTPUT REDIRECT` connections retaining a local
+NIC source IP therefore need no additional `allowIP` configuration. This exemption
+also covers local explicit HTTP/SOCKS clients, but never other hosts in the same
+subnet. Interface lookup failures fall back to the normal allowlist. Addresses are
+checked per connection without caching removed addresses. Destination deny and
+routing rules still apply; the anyproxy user exclusion below remains necessary to
+prevent loops. Windows/macOS ingress behavior is unchanged.
+
 ```bash
 # create a non-login user, use it to start anyproxy, avoiding its own traffic being re-forwarded into a loop
 sudo useradd -M -s /sbin/nologin anyproxy
@@ -72,7 +81,10 @@ sudo iptables -t nat -D OUTPUT 2           # delete the 2nd OUTPUT rule
 ```bash
 docker build -t anyproxy:latest .
 docker run anyproxy:latest
-docker run -p 3000:3000 anyproxy:latest -p '127.0.0.1:3001'
+# Inside the container the default binds 127.0.0.1 only; before publishing with -p
+# you must bind 0.0.0.0 explicitly with -l, and set allowIP (see below),
+# otherwise you expose an unauthenticated open proxy
+docker run -p 3000:3000 anyproxy:latest -l 0.0.0.0:3000 -p '127.0.0.1:3001'
 ```
 
 ## Windows notes

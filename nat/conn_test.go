@@ -145,10 +145,16 @@ func TestClientIPOf(t *testing.T) {
 		})
 	}
 
-	// 不配置白名单时，未知真实 IP 不额外限制 WebSocket 接入。
+	// 不配置白名单时是安全默认: 仅放行回环来源, 非回环/未知来源一律拒绝。
 	conf.SetRouterConfig(&conf.Router{})
-	if !serverIPAllowedWithLoopback("", false) {
-		t.Fatal("no allowIP configured, but missing client IP was rejected")
+	if serverIPAllowedWithLoopback("", false) {
+		t.Fatal("no allowIP configured, but missing client IP was accepted")
+	}
+	if !serverIPAllowedWithLoopback("127.0.0.1", true) {
+		t.Fatal("no allowIP configured, but loopback was rejected")
+	}
+	if serverIPAllowedWithLoopback("198.51.100.9", true) {
+		t.Fatal("no allowIP configured, but a non-loopback IP was accepted")
 	}
 
 	// 不配置可信代理或网关密钥时，忽略代理请求头。

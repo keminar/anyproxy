@@ -4,7 +4,7 @@ The default config path is `conf/router.yaml` (specifiable with `-c`). Search or
 
 With `watcher: true`, supported settings such as `default` and `hosts` reload automatically. Listener changes require a restart.
 
-Use one YAML document. Invalid access-policy fields (including top-level and host allowIP), invalid targets or multiple documents reject the load. Unknown ordinary fields may be ignored; some non-policy type errors are logged as a count and other settings still apply. Failed reloads retain the last valid configuration. Empty IP allowlists are unrestricted; an empty receive.allow authorizes no peers. See [hot reload](hot-reload.md).
+Use one YAML document. Invalid access-policy fields (including top-level and host allowIP), invalid targets or multiple documents reject the load. Unknown ordinary fields may be ignored; some non-policy type errors are logged as a count and other settings still apply. Failed reloads retain the last valid configuration. An empty IP allowlist only permits loopback (local) sources; an empty receive.allow authorizes no peers. See [hot reload](hot-reload.md).
 
 HTTP requests pass the source allowlist before ordinary or WebSocket forwarding. The subscriber’s local proxy applies its own destination policy, and direct connections dial only a checked numeric address. If an external proxy handles DNS or egress, configure the destination ACL at that proxy’s egress.
 
@@ -14,11 +14,11 @@ This page explains each config section in turn. Routing semantics (`target`/`pro
 
 | Field | Type | Default | Description |
 |------|------|------|------|
-| `listen` | string | `:3000` | Listen address:port; lower priority than `-l`. Comma-separated to bind multiple complete addresses at once (each needs its own port, e.g. `192.168.1.5:3000,10.0.0.5:3000`), letting you bind several internal-network IPs without listening on `0.0.0.0` or being limited to a single IP. Set to `off` (or `none`/`-`) to **disable the proxy listener**, running only background services like websocket/tun (pure intranet-penetration scenario, no local proxy port needed). After disabling, the websocket "HTTP header subscription" path stops working (it depends on the local proxy); the "raw TCP forward" is unaffected |
+| `listen` | string | `127.0.0.1:3000` | Listen address:port; lower priority than `-l`. The default binds loopback only (the proxy entry has no authentication; it never faces the LAN/public internet). For external access configure it explicitly together with `allowIP`. Comma-separated to bind multiple complete addresses at once (each needs its own port, e.g. `192.168.1.5:3000,10.0.0.5:3000`), letting you bind several internal-network IPs without listening on `0.0.0.0` or being limited to a single IP. Set to `off` (or `none`/`-`) to **disable the proxy listener**, running only background services like websocket/tun (pure intranet-penetration scenario, no local proxy port needed). After disabling, the websocket "HTTP header subscription" path stops working (it depends on the local proxy); the "raw TCP forward" is unaffected |
 | `network` | string | `tcp` | Listen protocol: `tcp` (v4+v6) / `tcp4` / `tcp6` |
 | `watcher` | bool | false | Whether to watch config file changes and hot-reload `default`/`hosts` |
 | `token` | string | — | Encryption key for communicating with tunneld; any length works as long as both ends match (internally normalized into a 16-byte AES key) |
-| `allowIP` | []string | empty = unrestricted | Client IPs allowed to access, supports CIDR |
+| `allowIP` | []string | empty = loopback only | Client IPs allowed to access, supports CIDR; external (LAN/public) access must be listed explicitly |
 | `mode` | string | `proxy` | Run mode (mutually exclusive): `proxy` / `tunnel` / `tun` / `bypass` (Linux only) / `tcpcopy`; lower priority than `-mode`. websocket intranet penetration is not a `mode` value — it is an independent switch coexisting with any mode |
 
 ## log
@@ -200,8 +200,8 @@ Config is split by role into `server` (server side) / `client` (client side) blo
 | Field | Description |
 |------|------|
 | `websocket.server.listen` | Server-side listen address:port |
-| `websocket.server.users` | Authentication account array, each `{user, pass, disable}`, verifies connecting subscribers; `disable: true` can temporarily disable an account |
-| `websocket.server.allowIP` | Allowed client IP whitelist (CIDR/single IP), empty = unrestricted; judged by real TCP source, loopback always allowed |
+| `websocket.server.users` | Authentication account array, each `{user, pass, disable}`, verifies connecting subscribers; `disable: true` can temporarily disable an account. pass is deprecated, prefer key (`anyproxy -genkey`); see [websocket.md](websocket.md#multi-user-authentication) |
+| `websocket.server.allowIP` | Allowed client IP whitelist (CIDR/single IP), empty = loopback only (external subscribers are rejected); judged by real TCP source |
 | `websocket.server.forward` | Server-side raw TCP forward entry list, elements are `{listen, email, tag}`; `tag` pairs with the subscriber's `client.forward[].tag` to decide which of its forward rules a connection lands on |
 | `websocket.client.connect` | Client connection address:port |
 | `websocket.client.host` | connect's domain |

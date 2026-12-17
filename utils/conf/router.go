@@ -531,7 +531,7 @@ func (r ClientReceive) Lookup(email string) (uuid string, ok bool) {
 // ServerUser 服务端多用户鉴权的一条 {user, pass}, 见 WsServer.Users。
 type ServerUser struct {
 	User string `yaml:"user"` //认证用户
-	Pass string `yaml:"pass"` //密码(与 key 二选一)
+	Pass string `yaml:"pass"` //密码(已弃用, 与 key 二选一、都配时用 key; 推荐 -genkey 密钥鉴权)
 	// Key 为该账号的 Ed25519 公钥(base64), 与 Pass 二选一; 两者都配时优先用 Key。
 	// 用 anyproxy -genkey 生成密钥对: 私钥配在订阅方 client.key, 公钥配在这里。
 	//
@@ -596,7 +596,7 @@ type WsClient struct {
 	Proxy string `yaml:"proxy"`
 
 	User  string `yaml:"user"`  //认证用户(发给服务端)
-	Pass  string `yaml:"pass"`  //密码(与 key 二选一)
+	Pass  string `yaml:"pass"`  //密码(已弃用, 与 key 二选一、都配时用 key; 推荐 -genkey 密钥鉴权)
 	Key   string `yaml:"key"`   //Ed25519 私钥(base64), 与 pass 二选一; 两者都配时优先用 key。见 ServerUser.Key
 	Email string `yaml:"email"` //Email用于定位用户, 不鉴权
 
@@ -794,7 +794,7 @@ type FirstLine struct {
 
 // Router 配置文件模型
 type Router struct {
-	Listen    string    `yaml:"listen"`    //监听端口
+	Listen    string    `yaml:"listen"`    //监听端口, 留空默认 127.0.0.1:3000(仅本机可用); 要局域网/公网访问需显式配置并同时配 allowIP
 	Network   string    `yaml:"network"`   //监听协议
 	Log       Log       `yaml:"log"`       //日志目录
 	Watcher   bool      `yaml:"watcher"`   //是否监听配置文件变化

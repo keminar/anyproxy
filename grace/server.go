@@ -198,7 +198,7 @@ func (srv *Server) newConn(rwc *net.TCPConn) *conn {
 func (srv *Server) ListenAndServe() (err error) {
 	addr := srv.Addr
 	if addr == "" {
-		addr = ":3000"
+		addr = "127.0.0.1:3000"
 	}
 
 	go srv.handleSignals()

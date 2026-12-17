@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -137,6 +138,8 @@ func Eable() bool {
 
 // NewServer 开启服务
 func NewServer(addr *string) {
+	warnWsAllowIPEmpty(*addr)
+	warnWsPassDeprecated()
 	hub := newHub()
 	bridge := newBridgeHub()
 	go bridge.run()
@@ -161,6 +164,51 @@ func NewServer(addr *string) {
 		}
 		time.Sleep(10 * time.Second)
 	}
+}
+
+// warnWsAllowIPEmpty 服务端起在非回环地址且 websocket.server.allowIP 为空时提醒:
+// 安全默认下空白名单只放行回环来源, 外部订阅方会被 serveWs/handleForward/UDP 中继
+// 拒绝, 必须显式配置 allowIP(订阅方出口 IP/CIDR)才能接入。每个进程只打一次。
+var warnWsAllowIPEmptyOnce sync.Once
+
+func warnWsAllowIPEmpty(addr string) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return
+	}
+	ip := net.ParseIP(host)
+	open := host == "" || host == "0.0.0.0" || host == "::" || (ip != nil && !ip.IsLoopback())
+	if !open {
+		return
+	}
+	if len(conf.RouterConfig().Websocket.Server.AllowIP) > 0 {
+		return
+	}
+	warnWsAllowIPEmptyOnce.Do(func() {
+		log.Printf("warning: websocket.server listen %s is reachable from outside but allowIP is empty; external subscribers will be REJECTED (secure default: empty allowIP only permits loopback). Add your subscribers' egress IPs/CIDRs to websocket.server.allowIP", addr)
+	})
+}
+
+// warnWsPassDeprecated pass 鉴权已弃用(2026-12 起): 仍配 pass 的账号走的是 md5
+// token 方案(明文 ws 上传输、时间窗口内可重放、服务端存有明文等价的密码)。提醒
+// 迁移到 -genkey 密钥鉴权(挑战-应答、不依赖两端时钟、服务端只存公钥)。key/pass
+// 都配的账号实际走密钥, pass 属冗余死配置, 也一并点名。热加载不重打, 每个进程
+// 只提示一次。
+var warnWsPassDeprecatedOnce sync.Once
+
+func warnWsPassDeprecated() {
+	var names []string
+	for _, u := range conf.RouterConfig().Websocket.Server.Users {
+		if u.Pass != "" {
+			names = append(names, u.User)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	warnWsPassDeprecatedOnce.Do(func() {
+		log.Printf("warning: websocket.server.users account(s) [%s] use pass auth, which is DEPRECATED (md5 token over plaintext ws, replayable within the auth time window); migrate to key auth: run `anyproxy -genkey`, put the private key in the subscriber's client.key and the public key in users[].key, then remove pass", strings.Join(names, ", "))
+	})
 }
 
 // Do not serve the global mux: it may contain unrelated diagnostic handlers.
@@ -405,23 +453,26 @@ func proxySecretOK(given string) bool {
 }
 
 // serverIPAllowed 判断接入 websocket 服务端的客户端 IP 是否在 server.allowIP 内。
-// 为空则不限制; loopback(本机自连) 始终放行; 支持 CIDR 与单 IP。
+// 为空仅放行 loopback(本机直连); 支持 CIDR 与单 IP。
 func serverIPAllowed(ip string) bool {
 	return serverIPAllowedWithLoopback(ip, true)
 }
 
 // 只有 TCP 直连的回环地址可以免查白名单；代理转交的地址必须匹配配置。
+// 白名单为空时是"安全默认仅放行本机"(2026-12 起), 不再等价于全放行: websocket
+// 接入、裸TCP转发入口、UDP 中继入口、direct 反射器共用这条判定, 空白名单时
+// 非回环来源一律拒绝; 要接入外部订阅方必须显式配置 websocket.server.allowIP。
 func serverIPAllowedWithLoopback(ip string, allowLoopback bool) bool {
 	allows := conf.RouterConfig().Websocket.Server.AllowIP
-	if len(allows) == 0 {
-		return true
-	}
 	parsed := net.ParseIP(ip)
 	if parsed == nil {
 		return false
 	}
 	if allowLoopback && parsed.IsLoopback() {
 		return true
+	}
+	if len(allows) == 0 {
+		return false
 	}
 	for _, p := range allows {
 		if ipInCIDR(parsed, p) {

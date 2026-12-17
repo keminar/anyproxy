@@ -11,7 +11,7 @@ Ready-to-use `conf/router.yaml` snippets by scenario. Field meanings in [configu
 All local TCP traffic is captured by the TUN and forwarded to one upstream socks5 (or tunnel/http). Cross-platform skeleton:
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 log:
   dir: ./logs/
 
@@ -45,7 +45,7 @@ tun:
 Most direct, a few domains via proxy, a few denied. Without TUN, point the system proxy/browser to `:3000`; also effective with TUN on.
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 default:
   target: auto          # default: local if reachable, else remote
   tcpTarget: remote
@@ -148,7 +148,7 @@ tun:
 Use iptables to redirect local traffic to anyproxy; more suitable for servers than TUN:
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 default:
   target: auto
   tcpTarget: remote

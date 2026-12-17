@@ -141,11 +141,11 @@ func genHead(mode string) string {
 }
 
 func genBase(mode string) string {
-	listen := ":3000"
-	listenNote := "# 代理监听地址端口, 优先级低于启动传参 -l。可逗号分隔写多个完整地址(各自带端口), 同时绑定多个内网网段 IP。填 off 则不起代理监听, 只跑 websocket/tun 等后台服务"
+	listen := "127.0.0.1:3000"
+	listenNote := "# 代理监听地址端口, 优先级低于启动传参 -l。默认只绑本机回环(代理入口无鉴权, 绑通配地址=对外裸奔)。要局域网/公网访问请改成绑具体地址或 0.0.0.0, 并同时配 allowIP。可逗号分隔写多个完整地址(各自带端口), 同时绑定多个内网网段 IP。填 off 则不起代理监听, 只跑 websocket/tun 等后台服务"
 	if mode == "tunnel" {
 		listen = ":3001"
-		listenNote = "# tunneld 服务端监听地址端口, 客户端用 -p tunnel://<本机IP>:3001 指过来"
+		listenNote = "# tunneld 服务端监听地址端口, 客户端用 -p tunnel://<本机IP>:3001 指过来。公网部署必须配下面的 allowIP(白名单为空时只放行本机)"
 	}
 	return fmt.Sprintf(`%s
 listen: %s
@@ -161,7 +161,8 @@ watcher: true
 # 两端必须一致, 请改掉这个默认值
 token: anyproxyproxyany
 
-# 允许连接本机监听端口的客户端 IP(单 IP 或 CIDR), 留空不限制
+# 允许连接本机监听端口的客户端 IP(单 IP 或 CIDR), 留空=仅放行本机(127.0.0.1/::1),
+# 外部来源一律拒绝; 要局域网/公网访问必须显式列出
 allowIP:
 #  - 192.168.1.0/24
 
@@ -420,10 +421,11 @@ func genWebsocketClient() string {
     host:
     # 账号, 与服务端 websocket.server.users 里的一条对应
     user:
-    # 密码(与 key 二选一), 服务端要求至少 18 位且要有字母和数字; 强度校验只在服务端做,
-    # 这里不达标本机也照样会拿去发起连接(方便老服务端场景), 但服务端会拒绝鉴权
+    # 密码(已弃用, 与 key 二选一、都配时用 key), 服务端要求至少 18 位且要有字母和数字;
+    # 强度校验只在服务端做, 这里不达标本机也照样会拿去发起连接(方便老服务端场景), 但服务端会拒绝鉴权。
+    # 推荐改用下面的 key: anyproxy -genkey 生成密钥对
     pass:
-    # 私钥(与 pass 二选一, 都配时用 key), anyproxy -genkey 生成, 对应公钥配到服务端 users[].key
+    # 私钥(推荐, 与 pass 二选一、都配时用 key), anyproxy -genkey 生成, 对应公钥配到服务端 users[].key
     key:
     # 用于定位本订阅方, 不参与鉴权
     email:

@@ -272,7 +272,10 @@ func main() {
 	// 是否后台运行
 	daemon.Daemonize(envRunMode, fd)
 
-	gListenAddrPort = config.IfEmptyThen(gListenAddrPort, conf.RouterConfig().Listen, ":3000")
+	// 默认只绑本机回环(2026-12 起的安全默认): 代理入口无鉴权(HTTP CONNECT/SOCKS5),
+	// 绑通配地址等于向局域网/公网开放。要外部访问需显式配置 listen(绑具体地址或
+	// 0.0.0.0)并同时配 allowIP。
+	gListenAddrPort = config.IfEmptyThen(gListenAddrPort, conf.RouterConfig().Listen, "127.0.0.1:3000")
 	// listen 显式设为 off/none/- 时不起代理监听, 仅跑 websocket/tun 等后台服务
 	// (典型: 纯 websocket 裸TCP穿透, 不需要本机代理端口)。
 	listenOff := isListenOff(gListenAddrPort)
@@ -284,6 +287,7 @@ func main() {
 	} else {
 		listenAddrs = parseListenAddrs(gListenAddrPort)
 		config.SetListenAddrs(listenAddrs)
+		warnOpenProxyListen(listenAddrs)
 	}
 
 	var writer io.Writer
@@ -448,6 +452,26 @@ func main() {
 		}(server)
 	}
 	serveWG.Wait()
+}
+
+// warnOpenProxyListen 代理监听绑在非回环地址(通配/内网/公网 IP)且 allowIP 为空时
+// 打一条提醒: 此时代理入口对外可达且无任何准入控制, 属高危配置。只提醒,
+// 不阻止——显式配置本来就是用户的明确意图, 但必须让用户在日志里看见后果。
+func warnOpenProxyListen(addrs []string) {
+	if len(conf.RouterConfig().AllowIP) > 0 {
+		return
+	}
+	for _, addr := range addrs {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(host)
+		open := host == "" || host == "0.0.0.0" || host == "::" || (ip != nil && !ip.IsLoopback())
+		if open {
+			log.Printf("warning: proxy listen %s is reachable from outside and has no access control (allowIP empty); anyone on the network can use this open proxy. Configure allowIP, or bind listen to 127.0.0.1", addr)
+		}
+	}
 }
 
 // isListenOff 判断监听地址是否被显式关闭(off/none/no/disable/-, 大小写不敏感)。
