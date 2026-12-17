@@ -4,7 +4,7 @@
 
 启用 `watcher: true` 后，`default`、`hosts` 等支持热加载的设置会自动更新。修改监听地址需要重启。
 
-配置必须是单个 YAML 文档。顶层和 hosts 的 allowIP 等访问策略校验失败、目标策略无效或包含多个文档时拒绝加载。普通未知字段可能被忽略；部分非策略字段类型错误只记录错误数量，其余设置仍会生效。热加载失败时保留上一份有效配置。空 IP 白名单仅放行本机(loopback)来源，receive.allow 为空表示不接受任何对端。详见[热加载](hot-reload.md)。
+配置必须是单个 YAML 文档。顶层和 hosts 的 allowIP 等访问策略校验失败、目标策略无效或包含多个文档时拒绝加载。普通未知字段可能被忽略；部分非策略字段类型错误只记录错误数量，其余设置仍会生效。热加载失败时保留上一份有效配置。空 IP 白名单仅放行本机(loopback)来源，放行所有来源需写 `0.0.0.0/0`（IPv6 源再加 `::/0`），receive.allow 为空表示不接受任何对端。详见[热加载](hot-reload.md)。
 
 HTTP 请求在进入普通转发或 WebSocket 转发之前均执行来源白名单。订阅端本地代理按自身配置复核最终目的地；直连只拨已检查的数字地址。如果将 DNS 或出站连接交给外部代理，需在该代理的出口配置目标 ACL。
 
@@ -18,7 +18,7 @@ HTTP 请求在进入普通转发或 WebSocket 转发之前均执行来源白名�
 | `network` | string | `tcp` | 监听协议：`tcp`(v4+v6) / `tcp4` / `tcp6` |
 | `watcher` | bool | false | 是否监听配置文件变化并热加载 `default`/`hosts` |
 | `token` | string | — | 与 tunneld 通信的加密密钥，长度不限，两端一致即可（内部会自动归一化成 16 位 AES key） |
-| `allowIP` | []string | 空=仅放行本机(loopback) | 允许访问的客户端 IP，支持 CIDR；要局域网/公网访问必须显式列出 |
+| `allowIP` | []string | 空=仅放行本机(loopback) | 允许访问的客户端 IP，支持 CIDR；要局域网/公网访问必须显式列出。放行所有来源写 `0.0.0.0/0`（IPv6 源再加 `::/0`）；只写单个 `0.0.0.0` 是单 IP 精确匹配，等于全部拒绝 |
 | `mode` | string | `proxy` | 运行模式（互斥）：`proxy` / `tunnel` / `tun` / `bypass`（仅 Linux）/ `tcpcopy`，优先级低于 `-mode`。websocket 内网穿透不是 mode 取值，独立开关、与任一 mode 共存 |
 
 ## log
@@ -201,7 +201,7 @@ macOS/Windows 已移除 bypass 模式：macOS 入站回包用 `tun.inboundPorts`
 |------|------|
 | `websocket.server.listen` | 服务端监听地址端口 |
 | `websocket.server.users` | 鉴权账号数组，每条 `{user, pass, disable}`，校验接入的订阅端；`disable: true` 可临时停用某个账号。pass 已弃用，推荐 key（`anyproxy -genkey`），字段详见 [websocket.md](websocket.md#多用户鉴权) |
-| `websocket.server.allowIP` | 可接入的客户端 IP 白名单（CIDR/单 IP），留空=仅放行本机(loopback)，外部订阅方会被拒绝；按真实 TCP 来源判定 |
+| `websocket.server.allowIP` | 可接入的客户端 IP 白名单（CIDR/单 IP），留空=仅放行本机(loopback)，外部订阅方会被拒绝；按真实 TCP 来源判定。放行所有来源写 `0.0.0.0/0`（IPv6 源再加 `::/0`）；只写单个 `0.0.0.0` 是单 IP 精确匹配，等于全部拒绝 |
 | `websocket.server.forward` | 服务端裸TCP转发入口列表，元素为 `{listen, email, tag}`；`tag` 与订阅端 `client.forward[].tag` 配对，决定连接落到对方哪条转发规则 |
 | `websocket.client.connect` | 客户端连接的地址端口 |
 | `websocket.client.host` | connect 的域名 |
@@ -212,7 +212,7 @@ macOS/Windows 已移除 bypass 模式：macOS 入站回包用 `tun.inboundPorts`
 | `websocket.client.forward` | 订阅端裸TCP转发目标列表，元素为 `{tag, target}`；`tag` 需与服务端 `server.forward[].tag` 一致才配对，未匹配到的一律拒绝 |
 | `websocket.client.uuid` | 本订阅端身份凭证，仅文件传输收发双方使用；**不在配置里写**，启动时自动生成并持久化到同名隐藏文件 `.router.uuid`，重启不变 | — |
 | `websocket.client.direct.accept` | `true` 时起 QUIC 监听并把端点通告服务端，允许通过本机 `receive.allow` UUID 证明的订阅方直连自己（路径 C） | — |
-| `websocket.client.direct.rules` | 本机入口规则 `{listen, forward: {email, tag}, via}`。`via` 留空走 QUIC 直连，填 VPS 的 email 走该 VPS 的 QUIC 盲中继，保留值 `relay` 走服务端 WebSocket TCP（不回落到 QUIC/UDP）。`listen` 可用 `tcp://`（默认）、`udp://` 或 `both://`；`via: relay` 拒绝后两种。`forward.tag` 选择目标订阅方的 `forward[]` 规则，不是端口号 | — |
+| `websocket.client.direct.rules` | 本机入口规则 `{listen, forward: {email, tag}, via, allowIP}`。`allowIP` 留空=只放行回环直连（同 `websocket.server.allowIP`），全放行写 `["0.0.0.0/0", "::/0"]`。`via` 留空走 QUIC 直连，填 VPS 的 email 走该 VPS 的 QUIC 盲中继，保留值 `relay` 走服务端 WebSocket TCP（不回落到 QUIC/UDP）。`listen` 可用 `tcp://`（默认）、`udp://` 或 `both://`；`via: relay` 拒绝后两种。`forward.tag` 选择目标订阅方的 `forward[]` 规则，不是端口号 | — |
 | `websocket.client.direct.encrypt` | `true` 时打洞控制包额外 AES-256-GCM 加密，防运营商按明文特征丢包；默认 `false`，对 `direct.rules[]` 与 `-send`/`-recv` 同时生效 | — |
 | `websocket.client.direct.portmap` | `true` 时直连候选收集尝试 UPnP/PCP/NAT-PMP 端口映射；默认 `false` | — |
 | `websocket.client.direct.punchFirst` | `true` 声明本机在受限 CGNAT 后、主动直连时须先发首包（让对端接受方推迟打洞）；家宽连公网/云主机不通时设 | — |

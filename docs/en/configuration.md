@@ -4,7 +4,7 @@ The default config path is `conf/router.yaml` (specifiable with `-c`). Search or
 
 With `watcher: true`, supported settings such as `default` and `hosts` reload automatically. Listener changes require a restart.
 
-Use one YAML document. Invalid access-policy fields (including top-level and host allowIP), invalid targets or multiple documents reject the load. Unknown ordinary fields may be ignored; some non-policy type errors are logged as a count and other settings still apply. Failed reloads retain the last valid configuration. An empty IP allowlist only permits loopback (local) sources; an empty receive.allow authorizes no peers. See [hot reload](hot-reload.md).
+Use one YAML document. Invalid access-policy fields (including top-level and host allowIP), invalid targets or multiple documents reject the load. Unknown ordinary fields may be ignored; some non-policy type errors are logged as a count and other settings still apply. Failed reloads retain the last valid configuration. An empty IP allowlist only permits loopback (local) sources; allowing all sources requires `0.0.0.0/0` (plus `::/0` for IPv6 sources); an empty receive.allow authorizes no peers. See [hot reload](hot-reload.md).
 
 HTTP requests pass the source allowlist before ordinary or WebSocket forwarding. The subscriber’s local proxy applies its own destination policy, and direct connections dial only a checked numeric address. If an external proxy handles DNS or egress, configure the destination ACL at that proxy’s egress.
 
@@ -18,7 +18,7 @@ This page explains each config section in turn. Routing semantics (`target`/`pro
 | `network` | string | `tcp` | Listen protocol: `tcp` (v4+v6) / `tcp4` / `tcp6` |
 | `watcher` | bool | false | Whether to watch config file changes and hot-reload `default`/`hosts` |
 | `token` | string | — | Encryption key for communicating with tunneld; any length works as long as both ends match (internally normalized into a 16-byte AES key) |
-| `allowIP` | []string | empty = loopback only | Client IPs allowed to access, supports CIDR; external (LAN/public) access must be listed explicitly |
+| `allowIP` | []string | empty = loopback only | Client IPs allowed to access, supports CIDR; external (LAN/public) access must be listed explicitly. To allow ALL sources use `0.0.0.0/0` (plus `::/0` for IPv6 sources); bare `0.0.0.0` is an exact single-IP match and rejects everything |
 | `mode` | string | `proxy` | Run mode (mutually exclusive): `proxy` / `tunnel` / `tun` / `bypass` (Linux only) / `tcpcopy`; lower priority than `-mode`. websocket intranet penetration is not a `mode` value — it is an independent switch coexisting with any mode |
 
 ## log
@@ -201,7 +201,7 @@ Config is split by role into `server` (server side) / `client` (client side) blo
 |------|------|
 | `websocket.server.listen` | Server-side listen address:port |
 | `websocket.server.users` | Authentication account array, each `{user, pass, disable}`, verifies connecting subscribers; `disable: true` can temporarily disable an account. pass is deprecated, prefer key (`anyproxy -genkey`); see [websocket.md](websocket.md#multi-user-authentication) |
-| `websocket.server.allowIP` | Allowed client IP whitelist (CIDR/single IP), empty = loopback only (external subscribers are rejected); judged by real TCP source |
+| `websocket.server.allowIP` | Allowed client IP whitelist (CIDR/single IP), empty = loopback only (external subscribers are rejected); judged by real TCP source. To allow ALL sources use `0.0.0.0/0` (plus `::/0` for IPv6 sources); bare `0.0.0.0` is an exact single-IP match and rejects everything |
 | `websocket.server.forward` | Server-side raw TCP forward entry list, elements are `{listen, email, tag}`; `tag` pairs with the subscriber's `client.forward[].tag` to decide which of its forward rules a connection lands on |
 | `websocket.client.connect` | Client connection address:port |
 | `websocket.client.host` | connect's domain |
@@ -212,7 +212,7 @@ Config is split by role into `server` (server side) / `client` (client side) blo
 | `websocket.client.forward` | Subscriber raw TCP forward target list, elements are `{tag, target}`; `tag` must match the server's `server.forward[].tag` to pair, unmatched connections are rejected |
 | `websocket.client.uuid` | This subscriber's identity credential, used for end-to-end peer authentication; **not written in config**, auto-generated at startup and persisted to a same-name hidden file `.router.uuid`, unchanged across restarts | — |
 | `websocket.client.direct.accept` | When `true`, start QUIC listening and advertise the endpoint to the server, allowing other subscribers with a valid UUID proof against local `receive.allow` to connect (path C) | — |
-| `websocket.client.direct.rules` | Local entry rules `{listen, forward: {email, tag}, via}`. Empty `via` uses direct QUIC; a VPS email uses QUIC through that VPS. The exact value `relay` uses broker WebSocket TCP only (no QUIC/UDP fallback). `listen` supports `tcp://` (default), `udp://`, or `both://`; `via: relay` rejects the latter two. `forward.tag` selects the target subscriber's `forward[]` rule, not a port | — |
+| `websocket.client.direct.rules` | Local entry rules `{listen, forward: {email, tag}, via, allowIP}`. Empty `allowIP` = loopback only (same secure default as `websocket.server.allowIP`); allow all with `["0.0.0.0/0", "::/0"]`. Empty `via` uses direct QUIC; a VPS email uses QUIC through that VPS. The exact value `relay` uses broker WebSocket TCP only (no QUIC/UDP fallback). `listen` supports `tcp://` (default), `udp://`, or `both://`; `via: relay` rejects the latter two. `forward.tag` selects the target subscriber's `forward[]` rule, not a port | — |
 | `websocket.client.direct.encrypt` | When `true`, hole-punch control packets get extra AES-256-GCM encryption to prevent operators dropping packets by plaintext features; default `false`, applies to both `direct.rules[]` and `-send`/`-recv` | — |
 | `websocket.client.direct.portmap` | When `true`, direct candidate collection tries UPnP/PCP/NAT-PMP port mapping; default `false` | — |
 | `websocket.client.direct.punchFirst` | `true` declares this machine is behind restrictive CGNAT and, when actively connecting directly, must send the first packet first (letting the peer acceptor delay its punch); set when home broadband connecting to public cloud host fails | — |

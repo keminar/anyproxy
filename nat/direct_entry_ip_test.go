@@ -35,8 +35,28 @@ func TestEntryIPAllowlist(t *testing.T) {
 	}
 	for _, entries := range [][]string{nil, {}} {
 		empty, err := parseEntryIPAllowlist(entries)
-		if err != nil || !empty.allows(netip.MustParseAddr("203.0.113.20")) {
-			t.Fatalf("omitted or empty allowIP must not restrict: %v", err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, loopback := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1"} {
+			if !empty.allows(netip.MustParseAddr(loopback)) {
+				t.Errorf("empty allowIP must permit loopback %s", loopback)
+			}
+		}
+		if empty.allows(netip.MustParseAddr("203.0.113.20")) {
+			t.Error("empty allowIP must reject non-loopback sources (secure default)")
+		}
+		if empty.allows(netip.Addr{}) {
+			t.Error("empty allowIP must reject an unknown source")
+		}
+	}
+	all, err := parseEntryIPAllowlist([]string{"0.0.0.0/0", "::/0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{"203.0.113.20", "2001:db8::1", "::ffff:198.51.100.4"} {
+		if !all.allows(netip.MustParseAddr(src)) {
+			t.Errorf("0.0.0.0/0 plus ::/0 must allow every source, rejected %s", src)
 		}
 	}
 	for _, invalid := range []string{"", "localhost", "192.0.2.0/33", "127.0.0.1:8080"} {
@@ -142,18 +162,18 @@ func TestDirectEntryLogPrivacy(t *testing.T) {
 	defer log.SetOutput(previous)
 
 	var open entryIPAllowlist
-	open.warnIfOpen("tcp", net.ParseIP("127.0.0.1"))
-	open.warnIfOpen("udp", net.IPv6loopback)
+	open.warnEmptyAllowIP("tcp", net.ParseIP("127.0.0.1"))
+	open.warnEmptyAllowIP("udp", net.IPv6loopback)
 	limited := entryIPAllowlist{netip.MustParsePrefix("192.0.2.0/24")}
-	limited.warnIfOpen("tcp", net.IPv4zero)
-	if strings.Contains(out.String(), "has no source restriction") {
+	limited.warnEmptyAllowIP("tcp", net.IPv4zero)
+	if strings.Contains(out.String(), "empty allowIP") {
 		t.Fatal("unexpected warning for restricted or loopback listener")
 	}
-	open.warnIfOpen("udp", net.IPv6unspecified)
+	open.warnEmptyAllowIP("udp", net.IPv6unspecified)
 	var denied entryIPDeniedLog
 	denied.denied("udp", netip.MustParseAddr("192.0.2.31"))
 	text := out.String()
-	if !strings.Contains(text, "non-loopback udp") || !strings.Contains(text, "entry denied") || strings.Contains(text, "192.0.2.31") {
+	if !strings.Contains(text, "non-loopback udp") || !strings.Contains(text, "external clients will be REJECTED") || !strings.Contains(text, "entry denied") || strings.Contains(text, "192.0.2.31") {
 		t.Fatal("expected a listener warning and a redacted denial")
 	}
 }

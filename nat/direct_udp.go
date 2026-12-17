@@ -303,7 +303,7 @@ func (d *directPeer) listenUDPEntry(r conf.ClientDirect, allowIP entryIPAllowlis
 		d.logf("direct udp entry listen %s failed: %v", r.Listen, err)
 		return
 	}
-	allowIP.warnIfOpen("udp", conn.LocalAddr().(*net.UDPAddr).IP)
+	allowIP.warnEmptyAllowIP("udp", conn.LocalAddr().(*net.UDPAddr).IP)
 	e := &directUDPEntry{
 		peer:     d,
 		rule:     r,

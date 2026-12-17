@@ -10,6 +10,10 @@ import (
 )
 
 // entryIPAllowlist is compiled once per listener rule and shared by TCP and UDP.
+// An empty list is a secure default: only loopback sources are permitted, the
+// same rule as websocket.server.allowIP. To allow every source configure the
+// CIDRs 0.0.0.0/0 (IPv4) plus ::/0 (IPv6); a bare 0.0.0.0 is an exact single-IP
+// match and rejects everything.
 type entryIPAllowlist []netip.Prefix
 
 func parseEntryIPAllowlist(entries []string) (entryIPAllowlist, error) {
@@ -35,10 +39,10 @@ func parseEntryIPAllowlist(entries []string) (entryIPAllowlist, error) {
 }
 
 func (list entryIPAllowlist) allows(src netip.Addr) bool {
-	if len(list) == 0 {
-		return true
-	}
 	src = src.WithZone("").Unmap()
+	if len(list) == 0 {
+		return src.IsLoopback()
+	}
 	for _, prefix := range list {
 		if prefix.Contains(src) {
 			return true
@@ -80,9 +84,11 @@ func (l *entryIPDeniedLog) denied(protocol string, src netip.Addr) {
 	}
 }
 
-// Check the actual bound IP, including wildcard binds and resolved hostnames.
-func (list entryIPAllowlist) warnIfOpen(protocol string, ip net.IP) {
+// warnEmptyAllowIP 在监听绑非回环地址、allowIP 却为空时提醒: 安全默认只放行
+// 回环, 外部客户端会被拒。配了 allowIP 或只绑回环都不打, 免得正常配置刷屏。
+// 检查实际绑定的 IP, 覆盖通配地址与解析出来的主机名。
+func (list entryIPAllowlist) warnEmptyAllowIP(protocol string, ip net.IP) {
 	if len(list) == 0 && !ip.IsLoopback() {
-		log.Printf("warning: non-loopback %s direct listener has no source restriction; configure direct.rules[].allowIP or bind to loopback", protocol)
+		log.Printf("warning: non-loopback %s direct listener has empty allowIP; only loopback sources are permitted and external clients will be REJECTED (secure default); configure direct.rules[].allowIP to admit them (0.0.0.0/0 plus ::/0 allows all), or bind to loopback", protocol)
 	}
 }

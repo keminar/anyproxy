@@ -185,7 +185,7 @@ func warnWsAllowIPEmpty(addr string) {
 		return
 	}
 	warnWsAllowIPEmptyOnce.Do(func() {
-		log.Printf("warning: websocket.server listen %s is reachable from outside but allowIP is empty; external subscribers will be REJECTED (secure default: empty allowIP only permits loopback). Add your subscribers' egress IPs/CIDRs to websocket.server.allowIP", addr)
+		log.Printf("warning: websocket.server listen %s is reachable from outside but allowIP is empty; external subscribers will be REJECTED (secure default: empty allowIP only permits loopback). Add your subscribers' egress IPs/CIDRs to websocket.server.allowIP (to allow ALL sources use 0.0.0.0/0 plus ::/0; bare 0.0.0.0 is an exact single-IP match and rejects everything)", addr)
 	})
 }
 
@@ -453,7 +453,9 @@ func proxySecretOK(given string) bool {
 }
 
 // serverIPAllowed 判断接入 websocket 服务端的客户端 IP 是否在 server.allowIP 内。
-// 为空仅放行 loopback(本机直连); 支持 CIDR 与单 IP。
+// 为空仅放行 loopback(本机直连); 支持 CIDR 与单 IP。放行所有来源要写 CIDR:
+// 0.0.0.0/0(IPv4)与 ::/0(IPv6); 只写单个 0.0.0.0 是精确匹配、真实客户端源地址
+// 不可能是它, 等于全部拒绝。
 func serverIPAllowed(ip string) bool {
 	return serverIPAllowedWithLoopback(ip, true)
 }
@@ -462,6 +464,7 @@ func serverIPAllowed(ip string) bool {
 // 白名单为空时是"安全默认仅放行本机"(2026-12 起), 不再等价于全放行: websocket
 // 接入、裸TCP转发入口、UDP 中继入口、direct 反射器共用这条判定, 空白名单时
 // 非回环来源一律拒绝; 要接入外部订阅方必须显式配置 websocket.server.allowIP。
+// 放行所有来源写 0.0.0.0/0(IPv4)加 ::/0(IPv6), 不是单个 0.0.0.0。
 func serverIPAllowedWithLoopback(ip string, allowLoopback bool) bool {
 	allows := conf.RouterConfig().Websocket.Server.AllowIP
 	parsed := net.ParseIP(ip)
@@ -483,6 +486,8 @@ func serverIPAllowedWithLoopback(ip string, allowLoopback bool) bool {
 }
 
 // ipInCIDR 判断 IP 是否在 cidr 内(支持 ipv4/ipv6); 不是 CIDR 时按单 IP 比较。
+// 注意全放行必须写成 CIDR 0.0.0.0/0, 单个 0.0.0.0 只匹配源地址 0.0.0.0(不存在的
+// 情形), 不是"全部放行"。
 //
 // 单 IP 分支必须解析后用 IP.Equal 比, 不能比字符串: 同一个 IPv6 地址有多种写法
 // (大小写、是否压缩零段), 而 IP.String() 只产出规范形式 —— 配置里写

@@ -171,6 +171,12 @@ func listenForward(r conf.ServerForward) {
 
 // handleForward 处理一条进来的裸TCP连接: 选订阅方 -> 建 bridge -> 双向转发。
 func handleForward(conn *net.TCPConn, r conf.ServerForward) {
+	// 嵌入方的硬性入口策略独立于共享 allowIP，先拒绝再做任何转发工作。
+	if !forwardAdmissionAllowed(conn.RemoteAddr()) {
+		log.Printf("nat forward denied by admission on %s", r.Listen)
+		conn.Close()
+		return
+	}
 	// server.allowIP 白名单同样约束裸TCP入口(:listen)的来源: 按真实TCP来源判定,
 	// 为空不限制, loopback 始终放行(见 serverIPAllowed)。否则入口端口对公网全开,
 	// 会被扫描器不断连入并触发到内网目标的无谓转发。

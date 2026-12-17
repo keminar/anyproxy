@@ -84,7 +84,7 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist) 
 		d.logf("direct entry listen %s failed: %v", r.Listen, err)
 		return
 	}
-	allowIP.warnIfOpen("tcp", ln.Addr().(*net.TCPAddr).IP)
+	allowIP.warnEmptyAllowIP("tcp", ln.Addr().(*net.TCPAddr).IP)
 	if r.UsesWebSocketRelay() {
 		d.logf("websocket TCP entry listening on %s", r.Listen)
 	} else {
@@ -98,16 +98,16 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist) 
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		if len(allowIP) > 0 {
-			var src netip.Addr
-			if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
-				src = addr.AddrPort().Addr()
-			}
-			if !allowIP.allows(src) {
-				_ = conn.Close()
-				deniedLog.denied("tcp", src)
-				continue
-			}
+		// 空名单现在也走判定: 只放行回环, 外部来源被拒。白名单的 TCP 分支
+		// 原先只在 len>0 时检查, 必须去掉那个门, 否则空名单等于全放行。
+		var src netip.Addr
+		if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+			src = addr.AddrPort().Addr()
+		}
+		if !allowIP.allows(src) {
+			_ = conn.Close()
+			deniedLog.denied("tcp", src)
+			continue
 		}
 		go d.handleEntry(conn, r)
 	}

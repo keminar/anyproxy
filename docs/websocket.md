@@ -659,7 +659,7 @@ socket 也支持失效重建：网卡下线、地址被撤等情况下会丢弃�
 |------|------|
 | `listen` | websocket 监听地址，如 `:3002`（订阅端连它的 `/ws`）。等价 `-ws-listen` |
 | `users` | 鉴权账号数组，每条 `{user, pass, disable}` 或 `{user, key, disable}`（密码/密钥二选一；**pass 已弃用，推荐 key**）；不同订阅端各用各的账号，可单独停用某个，见下文「多用户鉴权」「密钥对鉴权」。`pass` 至少 18 位、英文字母和数字都要有，不达标（含没配 `pass` 又没配 `key`）的账号加载时会被自动置为 `disable`，日志里会说明原因 |
-| `allowIP` | 可接入的来源 IP 白名单（CIDR/单 IP，**IPv4 与 IPv6 都支持**），为空仅放行回环直连，外部来源默认拒绝。默认按真实 TCP 来源判定；配置可信反向代理时按其转交的有效客户端 IP 判定，该来源必须匹配白名单，无回环豁免。未获准的 WebSocket 接入在 upgrade 前拒绝。约束范围：WebSocket 接入、裸 TCP 转发入口（`forward.listen`）、UDP 中继及直连用的 UDP 反射器。与顶层代理入口 `allowIP` 分开配置 |
+| `allowIP` | 可接入的来源 IP 白名单（CIDR/单 IP，**IPv4 与 IPv6 都支持**），为空仅放行回环直连，外部来源默认拒绝。默认按真实 TCP 来源判定；配置可信反向代理时按其转交的有效客户端 IP 判定，该来源必须匹配白名单，无回环豁免。未获准的 WebSocket 接入在 upgrade 前拒绝。约束范围：WebSocket 接入、裸 TCP 转发入口（`forward.listen`）、UDP 中继及直连用的 UDP 反射器。与顶层代理入口 `allowIP` 分开配置。放行所有来源写 `0.0.0.0/0`（IPv6 源再加 `::/0`）；只写单个 `0.0.0.0` 是单 IP 精确匹配，等于全部拒绝 |
 | `forward` | 裸 TCP 转发入口规则数组（路径 B），每条 `{listen, email}`，见下 |
 
 ### 多用户鉴权
@@ -670,7 +670,7 @@ socket 也支持失效重建：网卡下线、地址被撤等情况下会丢弃�
 websocket:
   server:
     listen: :3002
-    allowIP: ["198.51.100.20/32"] # 替换为订阅端出口 IP/CIDR；forward 客户端也需放行
+    allowIP: ["198.51.100.20/32"] # 替换为订阅端出口 IP/CIDR；forward 客户端也需放行。全放行: ["0.0.0.0/0", "::/0"]（单写 0.0.0.0 是精确匹配、等于全拒）
     users:
       - user: dmit
         pass: Tr0ub4dor-and-Battery1
@@ -803,7 +803,7 @@ websocket:
 | 字段 | 说明 |
 |------|------|
 | `listen` | 本机入口监听地址，如 `:13389`；`:13389` 绑 `[::]` 双栈，IPv4 客户端也能连。可带协议前缀 `tcp://`(默认,可不写)/`udp://`/`both://`，如 `both://127.0.0.1:13389`——两种协议在 QUIC 上走不同承载（stream / datagram），见下文「TCP 与 UDP」；`both://` 常用于 RDP |
-| `allowIP` | 可选。限制访问本条 `listen` 的 TCP/UDP 源 IP，例如 `["127.0.0.1", "::1", "192.168.1.0/24"]`。支持 IPv4、IPv6 和 CIDR；不填或 `[]` 不限制，绑定非回环地址时会提示未限制来源。地址写错时跳过整条监听规则并记录日志。此项不替代接收方鉴权 |
+| `allowIP` | 可选。限制访问本条 `listen` 的 TCP/UDP 源 IP，例如 `["127.0.0.1", "::1", "192.168.1.0/24"]`。支持 IPv4、IPv6 和 CIDR；**不填或 `[]` 与 `websocket.server.allowIP` 一致：只放行回环直连（127.0.0.1/::1），外部来源默认拒绝**。要全放行写 `["0.0.0.0/0", "::/0"]`；只写单个 `0.0.0.0` 是单 IP 精确匹配，等于全拒。绑非回环地址且未配白名单时日志会提醒外部来源将被拒绝。地址写错时跳过整条监听规则并记录日志。此项不替代接收方鉴权 |
 | `forward.email` | 直连到这个 email 的订阅方（即 C，须与本条 `server` 连接下的另一订阅方一致） |
 | `forward.tag` | 告诉 C 用它自己 `client.forward[]` 里 `tag` 等于这个值的哪条规则；**不是**要 dial 的内网目标端口，也不是上面 `listen` 的端口——它从来就不是端口号，只是个字符串选择器（此字段以前叫 `forwardPort`，类型是 `uint16`，容易被当成端口看待，现已改名为 `tag`、类型是 `string`）。故意设计成白名单选号：没有它 A 只凭 `email` 就能让 C 转发到 C 配过的任意内网目标，有了它 C 只认自己 `forward` 里列出的 tag，未列出的一律拒绝 |
 | `via` | 可选。填一台公网 VPS 的 email(那台需开 `direct.relay`)，则经它盲转发到 `email`(最终目标 C)，而非直连；留空=直连。适用 A、C 都在受限 CGNAT 后彼此打不通、但各自能连通 VPS 的场景，见「经 VPS 盲转发中继」 |
@@ -862,7 +862,7 @@ websocket:
 - **`user`/`pass` 两端不一致** → 订阅端 token 校验失败、连不上。`pass` 必须两端都配（旧文档示例曾漏配订阅端 `pass`）；订阅端的 `user` 要能在服务端 `server.users` 里查到、且该条没设 `disable: true`，否则报 `user err`。
 - **`email` 对不上** → 裸 TCP 转发时服务端日志 `no forward ... no subscriber for email ...`。服务端 `server.forward.email` 必须等于某订阅端的 `client.email`。
 - **时钟漂移 > 300s** → 鉴权失败，订阅端会收到 `xtime err: your clock differs from the server by Ns ...`（带实际时差）。保证两端时间同步，或**改用密钥对鉴权**（见上），那套不看时钟。
-- **被服务端 `allowIP` 挡掉** → 订阅端日志 `ws connect err: ... (server replied 403 Forbidden ...)`。注意 IPv6 地址会轮换（RFC 4941 临时地址），白名单建议写前缀网段而不是单个地址。
+- **被服务端 `allowIP` 挡掉** → 订阅端日志 `ws connect err: ... (server replied 403 Forbidden ...)`。注意 IPv6 地址会轮换（RFC 4941 临时地址），白名单建议写前缀网段而不是单个地址。排障时可临时改 `["0.0.0.0/0", "::/0"]` 全放行验证是否白名单问题（验证完记得改回）。
 - **订阅端只认白名单**：只 dial 自己 `forward` 里写死的 `target`，未映射的 `tag` 直接拒绝——服务端入口端口被人乱连也打不进内网。**`forward[].tag` 必须和服务端该条 `forward[].tag` 逐字相等**（比如都写 `ssh`），跟任何端口号无关——服务端 `listen` 绑在 `:2224` 还是别的端口，和订阅端这里要填的字符串没有数值关系，改 `listen` 也不用跟着改订阅端配置；把 tag 误当端口号填（比如照抄 `listen` 里的数字）是最常见的配错。这条拒绝的原因会经 `METHOD_CLOSE` 带回服务端，体现在服务端 `nat forward closed ... reason=peer close: no forward target for entry tag "xxx"` 这一行里，不用再去订阅端本地日志找；老版本 anyproxy 没有这个回传，服务端只看得到症状（`up=19 down=0 dur=0s reason=...connection reset by peer`，客户端发了握手包却什么都没收到，很快自己断开）。
 - **UDP 中继的第一个包会慢一拍**：上行是收到第一个数据报才建的，头一个包要等 B→C→B 一个来回。RDP 会自己重试，不用管；自己写的 UDP 应用如果不重试就要注意。
 - **UDP 中继只在 `listen` 带 `udp://`/`both://` 前缀时才起**：不写前缀默认 `tcp://`，光配 `client.forward` 是不够的，入口那条规则的 `listen` 也得带上协议前缀。
