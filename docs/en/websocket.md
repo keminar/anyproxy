@@ -30,6 +30,8 @@ subscriber ──HTTP CONNECT / SOCKS5──▶ B's proxy port (exposed, e.g. :3
 
 ```yaml
 # B
+listen: "0.0.0.0:3000"
+allowIP: ["198.51.100.20/32"] # Replace with the subscriber's actual egress IP/CIDR
 websocket:
   server:
     listen: "127.0.0.1:8080"   # bound to loopback only, not exposed to the outside
@@ -38,10 +40,10 @@ websocket:
 websocket:
   client:
     connect: "127.0.0.1:8080"        # that loopback address of B above (only reachable through the proxy)
-    proxy: "http://<B's public IP>:3000"  # B's already-exposed proxy port; socks5:// also works
+    proxy: "http://<B's public IP>:3000"  # B's already-exposed proxy port (B must bind listen to a public address and configure allowIP explicitly); socks5:// also works
 ```
 
-`connect` still holds the target address to connect to (here B's loopback address); `proxy` only tells the local machine "who to go through when connecting to it". A loopback target itself is not subject to B's `allowIP` limit (see the `allowIP` row in "Configuration fields" below), so no separate configuration is needed for this path.
+`connect` holds the target address (B's loopback address); `proxy` selects the proxy used to reach it. B's top-level `allowIP` must permit the subscriber's egress IP at the proxy entry. B then connects to its own WebSocket listener over loopback, which is exempt from `websocket.server.allowIP`, so that separate list can remain empty. Sources forwarded by a trusted reverse proxy must still match the WebSocket allowlist.
 
 ## Two forwarding paths
 
@@ -642,8 +644,8 @@ The `websocket` section ([router.go](../utils/conf/router.go)'s `Websocket`) spl
 | Field | Description |
 |------|-------------|
 | `listen` | websocket listening address, e.g. `:3002` (subscribers connect to its `/ws`). Equivalent to `-ws-listen` |
-| `users` | array of authentication accounts, each `{user, pass, disable}` or `{user, key, disable}` (password/key, choose one); different subscribers use their own accounts, and a single one can be disabled separately, see "Multi-user authentication" / "Key-pair authentication" below. `pass` must be at least 18 chars with both English letters and digits; non-compliant accounts (including those with neither `pass` nor `key` configured) are auto-set to `disable` at load, with the reason logged |
-| `allowIP` | whitelist of client IPs that may connect (CIDR/single IP, **both IPv4 and IPv6 supported**); empty means unrestricted. Judged by **real TCP source** (`r.RemoteAddr`), not trusting spoofable headers like `X-Real-IP`; loopback is always allowed. On hit, rejected immediately, without even doing upgrade. Scope: websocket access, bare TCP forward entry (`forward.listen`), and the UDP reflector for direct |
+| `users` | array of authentication accounts, each `{user, pass, disable}` or `{user, key, disable}` (password/key, choose one; **pass is deprecated, prefer key**); different subscribers use their own accounts, and a single one can be disabled separately, see "Multi-user authentication" / "Key-pair authentication" below. `pass` must be at least 18 chars with both English letters and digits; non-compliant accounts (including those with neither `pass` nor `key` configured) are auto-set to `disable` at load, with the reason logged |
+| `allowIP` | Source IP allowlist (CIDR/single IP, **IPv4 and IPv6 supported**). Empty permits only direct loopback connections; external sources are rejected. Uses the real TCP source unless a configured trusted reverse proxy supplies a valid client IP; forwarded sources must match the list, without a loopback exemption. Unauthorized WebSocket connections are rejected before upgrade. Applies to WebSocket access, bare TCP forward entries (`forward.listen`), UDP relay and the direct UDP reflector. Separate from the top-level proxy entry `allowIP` |
 | `forward` | array of bare TCP forward entry rules (Path B), each `{listen, email}`, see below |
 
 ### Multi-user authentication
@@ -654,6 +656,7 @@ The server has only one form: the `websocket.server.users` array, each item `{us
 websocket:
   server:
     listen: :3002
+    allowIP: ["198.51.100.20/32"] # Replace with subscriber egress IPs/CIDRs; permit forward clients too
     users:
       - user: dmit
         pass: Tr0ub4dor-and-Battery1
@@ -676,7 +679,7 @@ Each account is **password or key, choose one** (if both are configured, key is 
 | `host` | the `Host` header/domain for `connect` (needed when going through a TLS gateway; can be the server IP if none) |
 | `proxy` | the upstream HTTP/SOCKS5 proxy to go through, format `scheme://host:port` (`socks5://` or `http://`). Used when `connect` is an intranet/loopback address not directly reachable, see "Exposing only one port". If not set, connects directly to `connect` as before |
 | `user` | authentication user, **must match the server** |
-| `pass` | authentication password, **must match the server**; participates in token computation, missing it causes auth failure. Choose one with `key`. The server requires it to be at least 18 chars with both English letters and digits, but this strength check is only done on the server — the local machine doesn't judge, and a weak password is still used to initiate connection, so a new-version subscriber can still connect to an un-upgraded old server |
+| `pass` | authentication password (**DEPRECATED, prefer `key`**), **must match the server**; participates in token computation, missing it causes auth failure. Choose one with `key`; key wins when both are set. The server requires it to be at least 18 chars with both English letters and digits, but this strength check is only done on the server — the local machine doesn't judge, and a weak password is still used to initiate connection, so a new-version subscriber can still connect to an un-upgraded old server |
 | `key` | authentication private key (generated by `anyproxy -genkey`), choose one with `pass`, uses key if both configured; the corresponding public key is configured in the server's `users[].key` |
 | `email` | this subscriber's identity, used for server/peer location (HTTP path assistance, TCP path matches `server.forward.email` by it, file transfer `-to`/`receive.allow` look up by it). Non-empty, itself not part of authentication nor a security boundary |
 | `uuid` | the identity credential of this config, used for end-to-end peer authentication and not sent to B. **Cannot be configured in the config file**: auto-generated at startup and persisted to a hidden file with the same directory and name as the config file (`router.yaml` → `.router.uuid`), unchanged on restart; `-c` pointing at different config files gives independent ones, not shared. Read the state file locally, transfer securely to the peer and fill into its `receive.allow[].uuid`. See "File transfer" |

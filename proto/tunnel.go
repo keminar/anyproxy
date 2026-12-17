@@ -949,7 +949,11 @@ func (s *tunnel) isAllowedWithConfig(cfg *conf.Router, allows []string) (string,
 	}
 
 	if len(allows) == 0 && len(cfg.AllowIP) == 0 {
-		return "", true
+		// 安全默认(2026-12): 白名单为空时不再全放行——等价于把代理入口对公网裸奔,
+		// 会被扫描器当天当免费代理用。只放行上方已判过的本机流量,
+		// 非本机来源一律拒绝; 要局域网/公网访问必须显式配 allowIP。
+		allowIPEmptyDenyHint()
+		return s.inboundIP, false
 	}
 
 	userIP := net.ParseIP(s.inboundIP)
@@ -961,6 +965,15 @@ func (s *tunnel) isAllowedWithConfig(cfg *conf.Router, allows []string) (string,
 		}
 	}
 	return s.inboundIP, false
+}
+
+// allowIPEmptyDenyHint 因"白名单为空只放行本机"而拒绝时的提示, 每个进程只打一次。
+var allowIPEmptyDenyHintOnce sync.Once
+
+func allowIPEmptyDenyHint() {
+	allowIPEmptyDenyHintOnce.Do(func() {
+		log.Println("allowIP is empty: only local sources are permitted (loopback/TUN self IP); non-local sources are rejected. If LAN/public access is intended, set allowIP (CIDR) in router.yaml")
+	})
 }
 
 // iPInCIDR 判断IP地址是否在指定的CIDR范围内,支持ipv4和ipv6

@@ -383,15 +383,17 @@ func genWebsocketServer() string {
     # 加载时会被自动停用; key 是 anyproxy -genkey 生成的公钥(推荐: 不依赖两端时钟, 只存公钥)
     users:
     #  - user: someone
-    #    pass:
+    #    pass:        # 已弃用, 推荐 -genkey 密钥鉴权(只存公钥, 不依赖两端时钟)
     #    key:
     #    disable: false
-    # 可接入来源 IP 白名单(CIDR/单 IP), 留空不限制; 本机回环直连始终放行
+    # 可接入来源 IP 白名单(CIDR/单 IP), 留空仅放行本机回环直连; 外部来源默认拒绝
+    # 外部订阅方及 forward 入口客户端需显式列出其出口 IP/CIDR
     allowIP:
     #  - 172.17.0.0/16
     # 可信反向代理(CIDR/单 IP): server 挂在 nginx 等代理后面时配置它, 客户端 IP 改取
     # 代理覆盖写入的 X-Real-IP 头(nginx: proxy_set_header X-Real-IP $remote_addr;),
-    # allowIP 白名单与连接事件都以该 IP 为准; 启用白名单时, 可信代理没有提供单个有效 IP 就拒绝。
+    # allowIP 白名单与连接事件都以该 IP 为准; 可信代理没有提供单个有效 IP 就拒绝。
+    # 代理转交的来源也必须匹配 allowIP, 不享受回环直连豁免。
     # 未识别为可信代理时按 TCP 对端判定。
     trustedProxies:
     #  - 127.0.0.1

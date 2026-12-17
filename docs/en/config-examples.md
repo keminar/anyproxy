@@ -216,9 +216,12 @@ Public-side HTTP requests carrying the `Anyproxy-Action: websocket` header and m
 
 ```yaml
 # server (public)
+listen: "0.0.0.0:3000"         # Explicitly expose the HTTP-header forwarding entry
+allowIP: ["203.0.113.30/32"]   # Replace with HTTP callers' egress IPs/CIDRs
 websocket:
   server:
     listen: :3002
+    allowIP: ["198.51.100.20/32"] # Replace with subscriber egress IPs/CIDRs
     users:
       - user: someuser
         pass: SomePass1234567890
@@ -244,10 +247,13 @@ The server starts a raw TCP listening port, bridges by `email` to the subscriber
 
 ```yaml
 # server (public)
-listen: off                   # pure penetration doesn't need local proxy listener, can disable (default :3000 if omitted)
+listen: off                   # pure penetration doesn't need local proxy listener, can disable (default 127.0.0.1:3000, loopback only, if omitted)
 websocket:
   server:
     listen: :3002
+    allowIP:                   # Applies to WebSocket subscribers and raw TCP/UDP forward entries
+      - "198.51.100.20/32"     # Replace with the intranet subscriber's egress IP/CIDR
+      - "203.0.113.30/32"      # Replace with the SSH caller's egress IP/CIDR
     users:
       - user: someuser
         pass: SomePass1234567890

@@ -34,6 +34,8 @@ B 就只需要留一个公网端口：
 
 ```yaml
 # B
+listen: "0.0.0.0:3000"
+allowIP: ["198.51.100.20/32"] # 替换为订阅端访问 B 时的真实出口 IP/CIDR
 websocket:
   server:
     listen: "127.0.0.1:8080"   # 只绑回环, 不对外暴露
@@ -42,12 +44,13 @@ websocket:
 websocket:
   client:
     connect: "127.0.0.1:8080"        # 就是 B 上面那个回环地址(经代理才到得了)
-    proxy: "http://<B的公网IP>:3000"  # B 已经暴露的代理端口; 也可以用 socks5://
+    proxy: "http://<B的公网IP>:3000"  # B 已经暴露的代理端口(需 B 显式配置 listen 绑公网并配 allowIP); 也可以用 socks5://
 ```
 
 `connect` 依旧填的是要连的目标地址（这里是 B 的回环地址），`proxy` 只是告诉本机
-「去连它的时候要经过谁」。回环目标本身不受 B 的 `allowIP` 限制（见下文「配置字段」
-`allowIP` 一行），不用为这条路径单独配它。
+「去连它的时候要经过谁」。顶层 `allowIP` 校验进入 B 代理端口的来源，必须放行订阅端出口。
+B 随后从回环连接自己的 WebSocket 服务，属于 `websocket.server.allowIP` 的回环直连豁免，
+所以该 WebSocket 白名单可以留空；经可信反向代理转交的来源仍必须匹配 WebSocket 白名单。
 
 ## 两条转发路径
 
@@ -655,8 +658,8 @@ socket 也支持失效重建：网卡下线、地址被撤等情况下会丢弃�
 | 字段 | 说明 |
 |------|------|
 | `listen` | websocket 监听地址，如 `:3002`（订阅端连它的 `/ws`）。等价 `-ws-listen` |
-| `users` | 鉴权账号数组，每条 `{user, pass, disable}` 或 `{user, key, disable}`（密码/密钥二选一）；不同订阅端各用各的账号，可单独停用某个，见下文「多用户鉴权」「密钥对鉴权」。`pass` 至少 18 位、英文字母和数字都要有，不达标（含没配 `pass` 又没配 `key`）的账号加载时会被自动置为 `disable`，日志里会说明原因 |
-| `allowIP` | 可接入的客户端 IP 白名单（CIDR/单 IP，**IPv4 与 IPv6 都支持**），为空不限制。按**真实 TCP 来源**（`r.RemoteAddr`）判定，不信任 `X-Real-IP` 等可伪造头部；loopback 始终放行。命中即拒绝、连 upgrade 都不做。约束范围：websocket 接入、裸 TCP 转发入口（`forward.listen`）、以及直连用的 UDP 反射器 |
+| `users` | 鉴权账号数组，每条 `{user, pass, disable}` 或 `{user, key, disable}`（密码/密钥二选一；**pass 已弃用，推荐 key**）；不同订阅端各用各的账号，可单独停用某个，见下文「多用户鉴权」「密钥对鉴权」。`pass` 至少 18 位、英文字母和数字都要有，不达标（含没配 `pass` 又没配 `key`）的账号加载时会被自动置为 `disable`，日志里会说明原因 |
+| `allowIP` | 可接入的来源 IP 白名单（CIDR/单 IP，**IPv4 与 IPv6 都支持**），为空仅放行回环直连，外部来源默认拒绝。默认按真实 TCP 来源判定；配置可信反向代理时按其转交的有效客户端 IP 判定，该来源必须匹配白名单，无回环豁免。未获准的 WebSocket 接入在 upgrade 前拒绝。约束范围：WebSocket 接入、裸 TCP 转发入口（`forward.listen`）、UDP 中继及直连用的 UDP 反射器。与顶层代理入口 `allowIP` 分开配置 |
 | `forward` | 裸 TCP 转发入口规则数组（路径 B），每条 `{listen, email}`，见下 |
 
 ### 多用户鉴权
@@ -667,6 +670,7 @@ socket 也支持失效重建：网卡下线、地址被撤等情况下会丢弃�
 websocket:
   server:
     listen: :3002
+    allowIP: ["198.51.100.20/32"] # 替换为订阅端出口 IP/CIDR；forward 客户端也需放行
     users:
       - user: dmit
         pass: Tr0ub4dor-and-Battery1
@@ -689,7 +693,7 @@ websocket:
 | `host` | `connect` 用的 `Host` 头/域名（走 TLS 网关时需要；无则可填服务端 IP） |
 | `proxy` | 经由的上游 HTTP/SOCKS5 代理，格式 `scheme://host:port`（`socks5://` 或 `http://`）。`connect` 是内网/回环地址、不能直接连通时用，见「只暴露一个端口」。不配则和以前一样直连 `connect` |
 | `user` | 鉴权用户，**与服务端一致** |
-| `pass` | 鉴权密码，**与服务端一致**；参与 token 计算，漏配会鉴权失败。与 `key` 二选一。服务端要求它至少 18 位、英文字母和数字都要有，但这条强度校验只在服务端做——本机不判断，弱密码照样会拿去发起连接，让新版本订阅端也能连尚未升级的旧服务端 |
+| `pass` | 鉴权密码（**已弃用，推荐 `key`**），**与服务端一致**；参与 token 计算，漏配会鉴权失败。与 `key` 二选一、都配时用 key。服务端要求它至少 18 位、英文字母和数字都要有，但这条强度校验只在服务端做——本机不判断，弱密码照样会拿去发起连接，让新版本订阅端也能连尚未升级的旧服务端 |
 | `key` | 鉴权私钥（`anyproxy -genkey` 生成），与 `pass` 二选一、都配时用它；对应公钥配在服务端 `users[].key` |
 | `email` | 本订阅端身份，用于服务端/对端定位（HTTP 路径辅助、TCP 路径按它匹配 `server.forward.email`、文件传输 `-to`/`receive.allow` 按它查表）。非空，本身不参与鉴权、也不是安全边界 |
 | `uuid` | 这份配置的身份凭证，用于端到端对端鉴权，不发送给 B。**不可在配置文件里配**：启动时自动生成并持久化到配置文件同目录、同名的隐藏文件（`router.yaml` 对应 `.router.uuid`），重启不变；`-c` 指向不同配置文件各自独立、不共用。从状态文件安全读取并传递给对端配进它的 `receive.allow[].uuid`。见「文件传输」 |
