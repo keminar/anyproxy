@@ -2,6 +2,7 @@ package nat
 
 import (
 	"fmt"
+	"github.com/keminar/anyproxy/utils/trace"
 	"log"
 	"net"
 )
@@ -18,6 +19,6 @@ func directTargetLog(email string, remote net.Addr, tag, target, result, reason 
 	return fmt.Sprintf("nat direct target email=%q transport_ip=%q tag=%q target=%q port=%q result=%q reason=%q", email, ip, tag, target, port, result, reason)
 }
 
-func logDirectTarget(email string, remote net.Addr, tag, target, result, reason string) {
-	log.Print(directTargetLog(email, remote, tag, target, result, reason))
+func logDirectTarget(id uint, email string, remote net.Addr, tag, target, result, reason string) {
+	log.Println(trace.ID(id), directTargetLog(email, remote, tag, target, result, reason))
 }
