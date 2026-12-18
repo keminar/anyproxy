@@ -130,7 +130,8 @@ func (d *directPeer) handleEntry(conn net.Conn, r conf.ClientDirect) {
 
 	sess, stream, err := d.openStream(r)
 	if err != nil {
-		log.Println(trace.ID(id), fmt.Sprintf("nat direct entry failed: %T", err))
+		log.Println(trace.ID(id), "nat direct entry failed:", directEntryFailureReason(err))
+		d.debugf("direct entry failure details: %v", err)
 		return
 	}
 	defer stream.Close()
@@ -806,6 +807,24 @@ func (d *directPeer) openDataStream(sess *directSession, tag string) (*quic.Stre
 // 重建连接, 那只会白白重打一次洞, 下一条流照样被拒。
 type directRejectedError struct {
 	reason string
+}
+
+// 常规日志只输出固定原因，不回显对端传来的目标地址、tag 或身份凭据。
+func directEntryFailureReason(err error) string {
+	var rejected *directRejectedError
+	if !errors.As(err, &rejected) {
+		return fmt.Sprintf("connection failed (%T); see debug log", err)
+	}
+	switch {
+	case strings.HasPrefix(rejected.reason, "no forward target for tag "):
+		return "peer rejected: no forward target for requested tag"
+	case strings.HasPrefix(rejected.reason, "dial ") && strings.Contains(rejected.reason, " failed:"):
+		return "peer rejected: target service connection failed"
+	case rejected.reason == "stream does not match the authorized tag, operation, or protocol":
+		return "peer rejected: stream does not match authorized tag, operation, or protocol"
+	default:
+		return "peer rejected: admission denied; see debug log"
+	}
 }
 
 func (e *directRejectedError) Error() string {

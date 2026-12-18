@@ -372,11 +372,17 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	// Keep the connection scoped to the tag and operation class authorized at setup.
 	isFile := head.Kind == directStreamFile || head.Kind == directStreamPull
 	if head.Tag != dc.tag || (isFile != (head.Tag == directFileTag)) || (!isFile && (head.Kind != directStreamData || !head.Ready)) {
+		if head.Kind == directStreamData {
+			logDirectTarget(dc.email, remote, head.Tag, "", "failed", "stream does not match authorized tag, operation, or protocol")
+		}
 		rejectDirectFlow(stream, head, "stream does not match the authorized tag, operation, or protocol")
 		return
 	}
 	cfg, sender, err := dc.currentSender()
 	if err != nil {
+		if head.Kind == directStreamData {
+			logDirectTarget(dc.email, remote, head.Tag, "", "failed", err.Error())
+		}
 		rejectDirectFlow(stream, head, err.Error())
 		return
 	}
@@ -396,6 +402,7 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	// 对端只能到达本机明确开放的目标。
 	target, ok := d.forward[head.Tag]
 	if !ok {
+		logDirectTarget(dc.email, remote, head.Tag, "", "failed", "no forward target for requested tag")
 		reason := fmt.Sprintf("no forward target for tag %q", head.Tag)
 		d.debugf("stream from %s: %s, rejected", remote, reason)
 		rejectDirectFlow(stream, head, reason)
@@ -407,16 +414,19 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	targetConn, err := bypassDial("tcp", target, 5*time.Second)
 	if err != nil {
 		reason := fmt.Sprintf("dial %s failed: %v", target, err)
+		logDirectTarget(dc.email, remote, head.Tag, target, "failed", err.Error())
 		d.debugf("stream from %s: %s", remote, reason)
 		rejectDirectFlow(stream, head, reason)
 		return
 	}
 	defer targetConn.Close()
 	if _, err := stream.Write([]byte{directAuthACK}); err != nil {
+		logDirectTarget(dc.email, remote, head.Tag, target, "failed", "send ready acknowledgement: "+err.Error())
 		d.debugf("data ready ack to %s failed: %v", remote, err)
 		return
 	}
 	log.Println(trace.ID(id), "nat direct accept")
+	logDirectTarget(dc.email, remote, head.Tag, target, "connected", "")
 
 	up, down := directCopy(stream, targetConn)
 	dur := time.Since(start)
