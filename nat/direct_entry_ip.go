@@ -79,9 +79,13 @@ func (l *entryIPDeniedLog) allow(src netip.Addr, now time.Time) bool {
 }
 
 func (l *entryIPDeniedLog) denied(protocol string, src netip.Addr) {
-	if l.allow(src.WithZone("").Unmap(), time.Now()) {
-		log.Printf("nat direct entry denied: protocol=%s reason=source IP not in outbound allowIP", protocol)
+	src = src.WithZone("").Unmap()
+	if !l.allow(src, time.Now()) {
+		return
 	}
+	// 写出实际被拒的源 IP：它就是访问本机 direct.rules[].listen 的那一端，
+	// 通常是本机/局域网地址，排障时必须能直接对照 allowIP 名单。
+	log.Printf("nat direct entry denied: protocol=%s source=%s reason=source IP not in outbound allowIP", protocol, src)
 }
 
 // warnEmptyAllowIP 在监听绑非回环地址、allowIP 却为空时提醒: 安全默认只放行

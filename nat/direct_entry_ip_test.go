@@ -155,7 +155,7 @@ func TestDirectUDPEntryAllowIP(t *testing.T) {
 	}
 }
 
-func TestDirectEntryLogPrivacy(t *testing.T) {
+func TestDirectEntryDeniedLog(t *testing.T) {
 	var out syncBuffer
 	previous := log.Writer()
 	log.SetOutput(&out)
@@ -170,10 +170,14 @@ func TestDirectEntryLogPrivacy(t *testing.T) {
 		t.Fatal("unexpected warning for restricted or loopback listener")
 	}
 	open.warnEmptyAllowIP("udp", net.IPv6unspecified)
+
 	var denied entryIPDeniedLog
 	denied.denied("udp", netip.MustParseAddr("192.0.2.31"))
 	text := out.String()
-	if !strings.Contains(text, "non-loopback udp") || !strings.Contains(text, "external clients will be REJECTED") || !strings.Contains(text, "entry denied") || strings.Contains(text, "192.0.2.31") {
-		t.Fatal("expected a listener warning and a redacted denial")
+	if !strings.Contains(text, "non-loopback udp") || !strings.Contains(text, "external clients will be REJECTED") || !strings.Contains(text, "entry denied") {
+		t.Fatal("expected a listener warning and a denial")
+	}
+	if !strings.Contains(text, "source=192.0.2.31") || !strings.Contains(text, "reason=source IP not in outbound allowIP") {
+		t.Fatal("denial must name the blocked source IP")
 	}
 }
