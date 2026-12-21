@@ -486,6 +486,10 @@ func (b *directBroker) dropRelay(token string) {
 
 // failRelay 中继会话任一步失败: 回错误给 A, 并摘除会话。按直连一贯约定直接失败、不兜底。
 func (b *directBroker) failRelay(rs *relaySession, reason string, targetResponded bool) {
+	// 普通级: A 端(新版)会原样展示 reason, B 端必须有同样的记录, 三端日志才能逐条
+	// 对上。reason 均为固定短语或参与者 email, 不含 UUID/token。
+	log.Printf("nat direct relay: session %s -> %s via %s failed: %s (token %s)",
+		rs.aEmail, rs.cEmail, rs.vpsEmail, reason, shortToken(rs.token))
 	b.dropRelay(rs.token)
 	rs.signal.finish("failed", targetResponded)
 	replyOffer(rs.asker, rs.askerID, DirectOffer{Err: reason})

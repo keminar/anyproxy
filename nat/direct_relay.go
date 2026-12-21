@@ -120,12 +120,19 @@ func (d *directPeer) onRelayOpen(msg *Message) {
 		reply(DirectReady{Err: "bad relay-open payload"})
 		return
 	}
+	// 拒绝先落一行普通级日志再回给 B: A 端(新版)会原样展示这些原因, VPS 端必须有
+	// 同样的记录, 三端日志才能逐条对上。原因都是固定短语或本机传输错误, 不含
+	// UUID/token 等凭据。
+	rejectOpen := func(reason string) {
+		d.logf("relay: relay request from %s rejected: %s", open.Email, reason)
+		reply(DirectReady{Err: reason})
+	}
 	if open.Token == "" {
-		reply(DirectReady{Err: "incomplete relay-open"})
+		rejectOpen("incomplete relay-open")
 		return
 	}
 	if !d.cfg.Direct.Relay {
-		reply(DirectReady{Err: "direct.relay is not enabled on this relay"})
+		rejectOpen("direct.relay is not enabled on this relay")
 		return
 	}
 	// 准入检查放在 openRelay 之前: 一旦开下去就占了一个专用 UDP socket 和一轮端点探测,
@@ -136,7 +143,7 @@ func (d *directPeer) onRelayOpen(msg *Message) {
 	// 失效——而"名单看着生效、实际没拦住"正是这个字段改名重做前的老毛病, 不能换个形式
 	// 再来一遍。没配 relayEmail 的部署走不到这两个分支, 行为完全不变。
 	if len(d.cfg.Direct.RelayEmail) > 0 && open.Email == "" {
-		d.debugf("relay: refused relay-open for token %s: relayEmail is configured but the server sent no requester email (old server?)", shortToken(open.Token))
+		d.logf("relay: relay request rejected: relayEmail is configured but the server sent no requester email (old server B)")
 		reply(DirectReady{Err: "relayEmail is configured on this relay but the signaling server did not provide the requester email; upgrade server B"})
 		return
 	}
@@ -144,13 +151,13 @@ func (d *directPeer) onRelayOpen(msg *Message) {
 		// 日志里记完整 email: 运维要照着它决定加不加名单。回给对端的话不带 email, 与
 		// file_pull.go 回错时不外传本机细节是同一个口径——对面自己是谁它清楚, 本机的
 		// 名单配成什么样没有理由告诉它。
-		d.debugf("relay: refused relay-open for token %s from %s: not in relayEmail", shortToken(open.Token), open.Email)
+		d.logf("relay: relay request from %s rejected: not in relayEmail", open.Email)
 		reply(DirectReady{Err: "this relay does not accept relay requests from your email"})
 		return
 	}
 	rb, err := d.openRelay(open.Token)
 	if err != nil {
-		d.debugf("relay: open for token %s failed: %v", shortToken(open.Token), err)
+		d.logf("relay: relay request from %s failed: cannot open relay endpoint: %v", open.Email, err)
 		reply(DirectReady{Err: fmt.Sprintf("cannot open relay endpoint: %v", err)})
 		return
 	}
