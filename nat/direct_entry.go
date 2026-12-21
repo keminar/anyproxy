@@ -809,11 +809,14 @@ type directRejectedError struct {
 	reason string
 }
 
-// 常规日志只输出固定原因，不回显对端传来的目标地址、tag 或身份凭据。
+// 常规日志不回显对端传来的自由文本（拨号目标地址、tag）。对端拒绝以外的原因都是
+// 本机产生的（信令、打洞、QUIC 拨号、超时），文本里只有本机配置里已有的身份与
+// 端点信息，没有 UUID/token 等凭据（token 只出现在 debugf），直接输出即可——
+// 排障不必每次都开 debug。
 func directEntryFailureReason(err error) string {
 	var rejected *directRejectedError
 	if !errors.As(err, &rejected) {
-		return fmt.Sprintf("connection failed (%T); see debug log", err)
+		return err.Error()
 	}
 	switch {
 	case strings.HasPrefix(rejected.reason, "no forward target for tag "):
