@@ -161,7 +161,9 @@ func (d *directPeer) onRelayOpen(msg *Message) {
 		reply(DirectReady{Err: fmt.Sprintf("cannot open relay endpoint: %v", err)})
 		return
 	}
-	d.debugf("relay: opened binding for token %s, endpoint(s) %v", shortToken(open.Token), rb.endpoints)
+	// 普通级: 中继会话的开始/结束事件要在 VPS 本地留下审计记录, 与 B 端的
+	// established/failed 行、A/C 端的连接日志逐条对上。
+	d.logf("relay: opened binding for token %s, endpoint(s) %v", shortToken(open.Token), rb.endpoints)
 	// 复用 d_ready 把 E 报回: 中继不终结 TLS, 无证书指纹(留空)。B 按这条 pending 是中继
 	// 会话处理, 不校验指纹(见 direct_broker.go onReady)。
 	reply(DirectReady{Candidates: candsFromAddrs(rb.endpoints), Endpoint: firstOf(rb.endpoints)})
@@ -775,7 +777,7 @@ func (d *directPeer) reapRelay() {
 			rb := d.relays[token]
 			delete(d.relays, token)
 			go func(token string, rb *relayBinding) {
-				d.debugf("relay: closing idle binding token %s (idle %s)", shortToken(token), rb.idleFor().Round(time.Second))
+				d.logf("relay: closing idle binding token %s (idle %s)", shortToken(token), rb.idleFor().Round(time.Second))
 				rb.close()
 			}(token, rb)
 		}

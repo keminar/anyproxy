@@ -362,7 +362,9 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
 		return
 	}
 	handedOff = true
-	directDebugf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
+	// 普通级: 中继会话的开始/结束事件要在 B 本地留下审计记录, 与 VPS 的
+	// opened/closed binding、A/C 端的连接日志逐条对上。失败路径见 failRelay。
+	log.Printf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
 }
 
 // onRelayReady 分派中继会话里两类 d_ready: VPS 报回的中继端点 E(role=open), C 报回的候选
@@ -448,6 +450,8 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 		} else {
 			rs.signal.finish("failed", true)
 		}
+		log.Printf("nat direct relay: session %s -> %s via %s established (token %s)",
+			rs.aEmail, rs.cEmail, rs.vpsEmail, shortToken(rs.token))
 		directDebugf("nat direct relay: session %s ready, offered endpoint %v to %s", shortToken(rs.token), rs.endpoint, rs.aEmail)
 	}
 }
