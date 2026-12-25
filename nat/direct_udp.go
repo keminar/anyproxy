@@ -59,6 +59,8 @@ type directConn struct {
 	// Immutable once authed is published.
 	rosterClient          *Client
 	email                 string
+	vpsEmail              string
+	vpsEndpoints          []directCandidate
 	credentialFingerprint [32]byte
 	// tag 是 authorize() 校验 token 时顺带记下的转发规则标识, 只在 authed 变 true
 	// 之前写入、之后只读——靠 authed 这个 atomic.Bool 的 store/load 提供的先后关系
@@ -121,6 +123,7 @@ func (dc *directConn) authorize(stream *quic.Stream, head directStreamHead) erro
 		return err
 	}
 	dc.rosterClient, dc.email, dc.tag = e.client, e.email, e.tag
+	dc.vpsEmail, dc.vpsEndpoints = e.vpsEmail, e.vpsEndpoints
 	dc.credentialFingerprint = directCredentialFingerprint(uuid)
 	// Reject a credential removed or rotated while the challenge was in flight.
 	if _, _, err := dc.currentSender(); err != nil {

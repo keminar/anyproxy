@@ -179,7 +179,11 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 	}
 	d.touchAccept()
 
-	d.tokens.putEntry(p.Token, directTokenEntry{tag: p.Tag, email: p.Email, client: c})
+	entry := directTokenEntry{tag: p.Tag, email: p.Email, client: c}
+	if p.Relay && p.VPSEmail != "" {
+		entry.vpsEmail, entry.vpsEndpoints = p.VPSEmail, peerCands
+	}
+	d.tokens.putEntry(p.Token, entry)
 	// 朝对端的**所有**候选各连发几个打洞包, 不等回执: C 这侧不需要知道哪条更快(择优是
 	// A 做的), 只需要把每条路上的返回通道开出来。等回执会白白拖住 ready, 让 A 多等近一秒。
 	//
@@ -384,7 +388,7 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	isFile := head.Kind == directStreamFile || head.Kind == directStreamPull
 	if head.Tag != dc.tag || (isFile != (head.Tag == directFileTag)) || (!isFile && (head.Kind != directStreamData || !head.Ready)) {
 		if head.Kind == directStreamData {
-			logDirectTarget(id, dc.email, remote, head.Tag, "", "failed", "stream does not match authorized tag, operation, or protocol")
+			dc.logTarget(id, remote, head.Tag, "", "failed", "stream does not match authorized tag, operation, or protocol")
 		}
 		rejectDirectFlow(stream, head, "stream does not match the authorized tag, operation, or protocol")
 		return
@@ -392,7 +396,7 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	cfg, sender, err := dc.currentSender()
 	if err != nil {
 		if head.Kind == directStreamData {
-			logDirectTarget(id, dc.email, remote, head.Tag, "", "failed", err.Error())
+			dc.logTarget(id, remote, head.Tag, "", "failed", err.Error())
 		}
 		rejectDirectFlow(stream, head, err.Error())
 		return
@@ -413,7 +417,7 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	// 对端只能到达本机明确开放的目标。
 	target, ok := d.forward[head.Tag]
 	if !ok {
-		logDirectTarget(id, dc.email, remote, head.Tag, "", "failed", "no forward target for requested tag")
+		dc.logTarget(id, remote, head.Tag, "", "failed", "no forward target for requested tag")
 		reason := fmt.Sprintf("no forward target for tag %q", head.Tag)
 		rejectDirectFlow(stream, head, reason)
 		return
@@ -423,16 +427,16 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	targetConn, err := bypassDial("tcp", target, 5*time.Second)
 	if err != nil {
 		reason := fmt.Sprintf("dial %s failed: %v", target, err)
-		logDirectTarget(id, dc.email, remote, head.Tag, target, "failed", err.Error())
+		dc.logTarget(id, remote, head.Tag, target, "failed", err.Error())
 		rejectDirectFlow(stream, head, reason)
 		return
 	}
 	defer targetConn.Close()
 	if _, err := stream.Write([]byte{directAuthACK}); err != nil {
-		logDirectTarget(id, dc.email, remote, head.Tag, target, "failed", "send ready acknowledgement: "+err.Error())
+		dc.logTarget(id, remote, head.Tag, target, "failed", "send ready acknowledgement: "+err.Error())
 		return
 	}
-	logDirectTarget(id, dc.email, remote, head.Tag, target, "connected", "")
+	dc.logTarget(id, remote, head.Tag, target, "connected", "")
 
 	up, down := directCopy(stream, targetConn)
 	dur := time.Since(start)

@@ -498,6 +498,9 @@ type directTokenEntry struct {
 	// The source email comes from the authenticated broker handoff, not the QUIC peer.
 	email  string
 	client *Client // target's WS carrier that delivered the handoff
+
+	vpsEmail     string
+	vpsEndpoints []directCandidate
 }
 
 func newDirectTokenStore() *directTokenStore {

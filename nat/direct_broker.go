@@ -404,8 +404,9 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 				shortToken(rs.token), eCands, rs.aEmail)
 		}
 		// 让 C 朝 E 打洞(Relay=true: C 立即打并发 nudge)并回自己的候选+指纹(role=punchC)。
+		// onReady 已核对回执来自本次登记的 VPS 连接，日志身份取该连接的 email。
 		punch := DirectPunch{PeerAddrs: eCands, PeerAddr: firstAddr(eCands), Token: rs.token,
-			Tag: rs.tag, Email: rs.aEmail, Encrypt: rs.encrypt, Relay: true}
+			Tag: rs.tag, Email: rs.aEmail, Encrypt: rs.encrypt, Relay: true, VPSEmail: c.Email}
 		body, err := encodeDirect(punch)
 		if err != nil {
 			fail("server encode relay punch failed")

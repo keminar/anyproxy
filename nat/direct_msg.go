@@ -149,6 +149,9 @@ type DirectPunch struct {
 	// 详见 docs/direct-relay-design.md。
 	Relay bool `json:"relay,omitempty"`
 
+	// VPSEmail 仅由 B 发给 C，来自本次回报中继端点的已认证 VPS 连接，用于日志。
+	VPSEmail string `json:"vpsEmail,omitempty"`
+
 	// Local-only attempt. Older targets see no PeerAddr/PeerAddrs and reject
 	// this attempt immediately; the regular direct request is independent.
 	LAN []directCandidate `json:"lan,omitempty"`
