@@ -16,9 +16,10 @@ import (
 var errRouteDenied = errors.New("deny")
 var errEmptyTargetHost = errors.New("target host is empty")
 
-// RoutePreview describes the local HTTPS CONNECT scenario before any TCP dial.
+// RoutePreview describes an explicit local proxy scenario before any TCP dial.
 type RoutePreview struct {
 	Kind           string   `json:"kind"`
+	Protocol       string   `json:"protocol,omitempty"`
 	Target         string   `json:"target,omitempty"`
 	Port           uint16   `json:"port,omitempty"`
 	Proxies        []string `json:"proxies,omitempty"`
@@ -60,9 +61,8 @@ func previewHost(s string) (string, bool) {
 	return ascii, true
 }
 
-func previewTarget(target string) (string, uint16, bool) {
+func previewTarget(target string, port uint16) (string, uint16, bool) {
 	host := strings.TrimSpace(target)
-	port := uint16(443)
 	if h, rawPort, err := net.SplitHostPort(host); err == nil {
 		host = h
 		p, err := strconv.ParseUint(rawPort, 10, 16)
@@ -72,7 +72,7 @@ func previewTarget(target string) (string, uint16, bool) {
 		port = uint16(p)
 	}
 	host, ok := previewHost(host)
-	// This diagnostic models the explicit HTTP CONNECT handler, whose
+	// The explicit HTTP proxy's
 	// hostname parser supports domains and IPv4 literals.
 	return host, port, ok && !strings.Contains(host, ":")
 }
@@ -80,20 +80,42 @@ func previewTarget(target string) (string, uint16, bool) {
 // PreviewHTTPS uses the current in-memory snapshot and the CONNECT route path.
 // It does not reserve loopguard slots, populate the DNS cache, or probe sockets.
 func PreviewHTTPS(ctx context.Context, target string) RoutePreview {
-	host, port, ok := previewTarget(target)
+	return previewExplicitProxy(ctx, target, protoHTTPS, 443)
+}
+
+// PreviewRoute accepts an authority, optionally tagged with the scheme.
+// The local client strips URL paths, queries and fragments before sending it.
+func PreviewRoute(ctx context.Context, target string) RoutePreview {
+	if scheme, authority, found := strings.Cut(target, "://"); found {
+		switch scheme {
+		case protoHTTP:
+			return previewExplicitProxy(ctx, authority, protoHTTP, 80)
+		case protoHTTPS:
+			return PreviewHTTPS(ctx, authority)
+		default:
+			return RoutePreview{Kind: "invalid"}
+		}
+	}
+	return PreviewHTTPS(ctx, target)
+}
+
+func previewExplicitProxy(ctx context.Context, target, protocol string, defaultPort uint16) RoutePreview {
+	host, port, ok := previewTarget(target, defaultPort)
 	if !ok {
-		return RoutePreview{Kind: "invalid"}
+		return RoutePreview{Kind: "invalid", Protocol: protocol}
 	}
 	cfg := conf.RouterConfig()
 	if cfg == nil {
-		return RoutePreview{Kind: "unavailable"}
+		return RoutePreview{Kind: "unavailable", Protocol: protocol}
 	}
-	p := &routePreview{ctx: ctx, result: RoutePreview{Target: net.JoinHostPort(host, strconv.Itoa(int(port))), Port: port}}
+	p := &routePreview{ctx: ctx, result: RoutePreview{
+		Protocol: protocol, Target: net.JoinHostPort(host, strconv.Itoa(int(port))), Port: port,
+	}}
 	s := &tunnel{req: &Request{}, inboundIP: "127.0.0.1", preview: p}
 	rule := findHost(cfg, host, "")
 	err := s.authorizeIngress(cfg, rule)
 	if err == nil {
-		err = s.handshakeAuthorized(cfg, rule, protoHTTPS, host, "", port)
+		err = s.handshakeAuthorized(cfg, rule, protocol, host, "", port)
 	}
 	switch {
 	case errors.Is(err, errRouteDenied):

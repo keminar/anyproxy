@@ -69,3 +69,36 @@ func TestPreviewHTTPSUsesLiveConnectRules(t *testing.T) {
 		t.Fatalf("cancelled lookup: %+v", got)
 	}
 }
+
+func TestPreviewRouteUsesSchemeAndPort(t *testing.T) {
+	original := conf.RouterConfig()
+	oldProxy := config.ProxyCmdline
+	t.Cleanup(func() {
+		conf.SetRouterConfig(original)
+		config.ProxyCmdline = oldProxy
+	})
+	config.ProxyCmdline = ""
+	conf.SetRouterConfig(&conf.Router{
+		Default: conf.Default{Target: "localport", DNS: "remote", Proxy: "socks5://upstream.test:1080", LocalPort: []int{80, 8080}},
+		Hosts:   []conf.Host{{Name: "same.test", IP: "203.0.113.10", Port: []conf.PortMap{{From: 8080, To: 8181}}}},
+	})
+	for _, tc := range []struct {
+		target, protocol, kind string
+		port                   uint16
+	}{
+		{"http://same.test", "http", "direct", 80},
+		{"https://same.test", "https", "proxy", 443},
+		{"http://same.test:8080", "http", "direct", 8181},
+		{"https://same.test:80", "https", "direct", 80},
+		{"same.test", "https", "proxy", 443},
+		{"same.test:80", "https", "direct", 80},
+		{"http://same.test:0", "http", "invalid", 0},
+		{"https://same.test/private", "https", "invalid", 0},
+		{"ftp://same.test", "", "invalid", 0},
+	} {
+		got := PreviewRoute(context.Background(), tc.target)
+		if got.Protocol != tc.protocol || got.Kind != tc.kind || got.Port != tc.port {
+			t.Errorf("PreviewRoute(%q) = %+v, want %s %s port %d", tc.target, got, tc.protocol, tc.kind, tc.port)
+		}
+	}
+}

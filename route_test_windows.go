@@ -68,7 +68,7 @@ func serveRouteTest(path string, service bool) error {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2500*time.Millisecond)
 		defer cancel()
-		data, err := json.Marshal(proto.PreviewHTTPS(ctx, target))
+		data, err := json.Marshal(proto.PreviewRoute(ctx, target))
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
