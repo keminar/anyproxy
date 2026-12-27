@@ -391,6 +391,9 @@ func (d *directPeer) authenticateSession(sess *directSession, token, tag string)
 	if _, err := io.ReadFull(stream, ack[:]); err != nil {
 		return fmt.Errorf("peer did not acknowledge UUID proof and stream readiness: %w", err)
 	}
+	if ack == [2]byte{directRejectACK, directUUIDProofRejected} {
+		return errors.New("peer rejected UUID proof; check this machine's registered UUID and sync the peer's receive.allow")
+	}
 	if ack != [2]byte{directAuthACK, directCapReadyACK} {
 		return errors.New("peer returned invalid UUID proof/readiness acknowledgement")
 	}

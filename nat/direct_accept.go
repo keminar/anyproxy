@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -368,6 +369,12 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 		_ = stream.SetWriteDeadline(time.Now().Add(2 * relayAuthWait))
 	}
 	if err := dc.authorize(stream, head); err != nil {
+		if errors.Is(err, errUUIDProofMismatch) {
+			// 此时发起端已提交证明并等待两个字节的确认。只回固定状态码。
+			if _, writeErr := stream.Write([]byte{directRejectACK, directUUIDProofRejected}); writeErr != nil {
+				d.debugf("UUID proof rejection to %s failed: %v", remote, writeErr)
+			}
+		}
 		// 普通级: A 端(新版)会把鉴权失败的原因直接展示或映射为固定短语, C 端
 		// 必须有同样的记录, 两端日志才能逐条对上。原因都是固定短语或本机传输
 		// 错误, 不含 UUID/token 等凭据。

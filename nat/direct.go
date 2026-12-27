@@ -542,6 +542,8 @@ const (
 	directStreamData  = "data"
 	directAuthACK     = byte(1)
 	directCapReadyACK = byte(1)
+	// 认证流第二个字节为 0 表示 UUID 证明被拒绝，旧版也不会当成成功确认。
+	directUUIDProofRejected = byte(0)
 	// directRejectACK 数据流被 C 明确拒绝(比如 tag 没有 forward 映射), 不是连接坏了。
 	// 与 directAuthACK 区分开, 好让 A 不把这种配置问题误判成 session 损坏去重建。
 	directRejectACK = byte(2)
