@@ -111,7 +111,8 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 	// 短语, C 端必须有同样的记录, 两端日志才能逐条对上。原因都是固定短语或本机
 	// 传输错误, 不含 UUID/token 等凭据。
 	rejectReady := func(reason string) {
-		d.logf("direct request from %s rejected: %s", p.Email, reason)
+		// Email 来自消息体, 用 %q 转义以防换行伪造日志行; reason 同样加引号。
+		d.logf("direct request from %q rejected: %q", p.Email, reason)
 		reply(DirectReady{Err: reason})
 	}
 	peerCands := mergeCandidates(p.PeerAddrs, p.PeerAddr)

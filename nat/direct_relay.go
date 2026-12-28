@@ -124,7 +124,8 @@ func (d *directPeer) onRelayOpen(msg *Message) {
 	// 同样的记录, 三端日志才能逐条对上。原因都是固定短语或本机传输错误, 不含
 	// UUID/token 等凭据。
 	rejectOpen := func(reason string) {
-		d.logf("relay: relay request from %s rejected: %s", open.Email, reason)
+		// Email 来自消息体, 用 %q 转义以防换行伪造日志行; reason 同样加引号。
+		d.logf("relay: relay request from %q rejected: %q", open.Email, reason)
 		reply(DirectReady{Err: reason})
 	}
 	if open.Token == "" {
@@ -151,13 +152,13 @@ func (d *directPeer) onRelayOpen(msg *Message) {
 		// 日志里记完整 email: 运维要照着它决定加不加名单。回给对端的话不带 email, 与
 		// file_pull.go 回错时不外传本机细节是同一个口径——对面自己是谁它清楚, 本机的
 		// 名单配成什么样没有理由告诉它。
-		d.logf("relay: relay request from %s rejected: not in relayEmail", open.Email)
+		d.logf("relay: relay request from %q rejected: not in relayEmail", open.Email)
 		reply(DirectReady{Err: "this relay does not accept relay requests from your email"})
 		return
 	}
 	rb, err := d.openRelay(open.Token)
 	if err != nil {
-		d.logf("relay: relay request from %s failed: cannot open relay endpoint: %v", open.Email, err)
+		d.logf("relay: relay request from %q failed: cannot open relay endpoint: %q", open.Email, err)
 		reply(DirectReady{Err: fmt.Sprintf("cannot open relay endpoint: %v", err)})
 		return
 	}
