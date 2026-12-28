@@ -54,6 +54,16 @@ func newResolveLookupCache() *resolveLookupCache {
 	}
 }
 
+// Peek returns live cache state without evicting entries or logging lookups.
+func (c *resolveLookupCache) Peek(host string) (string, DialState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if hit := c.ips[host]; hit != nil && hit.expires.After(time.Now()) {
+		return hit.ipv4, hit.state
+	}
+	return "", StateNone
+}
+
 // Lookup 查找
 func (c *resolveLookupCache) Lookup(logID uint, host string) (string, DialState) {
 	c.mu.Lock()

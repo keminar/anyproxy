@@ -306,6 +306,7 @@ func main() {
 
 	// 加载 geoip/geosite 数据集(配了才加载, 供 hosts 的 geoip:/geosite: 匹配)
 	loadGeo()
+	startRouteTest()
 
 	// Never expose diagnostics on the proxy or WebSocket mux.
 	if gPprof != "" {

@@ -794,22 +794,23 @@ type FirstLine struct {
 
 // Router 配置文件模型
 type Router struct {
-	Listen    string    `yaml:"listen"`    //监听端口, 留空默认 127.0.0.1:3000(仅本机可用); 要局域网/公网访问需显式配置并同时配 allowIP
-	Network   string    `yaml:"network"`   //监听协议
-	Log       Log       `yaml:"log"`       //日志目录
-	Watcher   bool      `yaml:"watcher"`   //是否监听配置文件变化
-	Token     string    `yaml:"token"`     //加密值, 和tunnel通信密钥, 两端保持一致即可, 长度不限(内部会自动归一化成16位AES key)
-	TcpCopy   TcpCopy   `yaml:"tcpcopy"`   //进行tcp转发模式
-	Mode      string    `yaml:"mode"`      //运行模式: proxy=客户端(默认); tunnel=服务端tunneld; tun=建TUN网卡全局代理; bypass=仅绑物理网卡绕行; tcpcopy=端口转发。命令行 -mode 优先
-	Tun       Tun       `yaml:"tun"`       //TUN虚拟网卡全局代理(mode=tun); mode=bypass 复用 tun.linux.excludeNics/device
-	LoopGuard LoopGuard `yaml:"loopGuard"` //死循环兜底熔断器
-	GeoIP     []GeoFile `yaml:"geoip"`     //geoip 数据文件列表(一个文件可多类别; cats 空=全部)
-	GeoSite   []GeoFile `yaml:"geosite"`   //geosite 数据文件列表
-	Default   Default   `yaml:"default"`   //默认配置
-	Hosts     []Host    `yaml:"hosts"`     //域名列表
-	AllowIP   []string  `yaml:"allowIP"`   //可以访问的客户端IP
-	FirstLine FirstLine `yaml:"firstLine"` //http请求首行域名和头部域名相同时删除首行域名
-	Websocket Websocket `yaml:"websocket"` //会话订阅请求信息
+	ProxyLabels map[string]string `yaml:"proxyLabels,omitempty"` // Display names for diagnostic output only.
+	Listen      string            `yaml:"listen"`                //监听端口, 留空默认 127.0.0.1:3000(仅本机可用); 要局域网/公网访问需显式配置并同时配 allowIP
+	Network     string            `yaml:"network"`               //监听协议
+	Log         Log               `yaml:"log"`                   //日志目录
+	Watcher     bool              `yaml:"watcher"`               //是否监听配置文件变化
+	Token       string            `yaml:"token"`                 //加密值, 和tunnel通信密钥, 两端保持一致即可, 长度不限(内部会自动归一化成16位AES key)
+	TcpCopy     TcpCopy           `yaml:"tcpcopy"`               //进行tcp转发模式
+	Mode        string            `yaml:"mode"`                  //运行模式: proxy=客户端(默认); tunnel=服务端tunneld; tun=建TUN网卡全局代理; bypass=仅绑物理网卡绕行; tcpcopy=端口转发。命令行 -mode 优先
+	Tun         Tun               `yaml:"tun"`                   //TUN虚拟网卡全局代理(mode=tun); mode=bypass 复用 tun.linux.excludeNics/device
+	LoopGuard   LoopGuard         `yaml:"loopGuard"`             //死循环兜底熔断器
+	GeoIP       []GeoFile         `yaml:"geoip"`                 //geoip 数据文件列表(一个文件可多类别; cats 空=全部)
+	GeoSite     []GeoFile         `yaml:"geosite"`               //geosite 数据文件列表
+	Default     Default           `yaml:"default"`               //默认配置
+	Hosts       []Host            `yaml:"hosts"`                 //域名列表
+	AllowIP     []string          `yaml:"allowIP"`               //可以访问的客户端IP
+	FirstLine   FirstLine         `yaml:"firstLine"`             //http请求首行域名和头部域名相同时删除首行域名
+	Websocket   Websocket         `yaml:"websocket"`             //会话订阅请求信息
 }
 
 // LoadRouterConfig 加载配置
