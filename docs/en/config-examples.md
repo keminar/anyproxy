@@ -11,7 +11,7 @@ Ready-to-use `conf/router.yaml` snippets by scenario. Field meanings in [configu
 All local TCP traffic is captured by the TUN and forwarded to one upstream socks5 (or tunnel/http). Cross-platform skeleton:
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 log:
   dir: ./logs/
 
@@ -45,7 +45,7 @@ tun:
 Most direct, a few domains via proxy, a few denied. Without TUN, point the system proxy/browser to `:3000`; also effective with TUN on.
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 default:
   target: auto          # default: local if reachable, else remote
   tcpTarget: remote
@@ -148,7 +148,7 @@ tun:
 Use iptables to redirect local traffic to anyproxy; more suitable for servers than TUN:
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 default:
   target: auto
   tcpTarget: remote
@@ -216,9 +216,12 @@ Public-side HTTP requests carrying the `Anyproxy-Action: websocket` header and m
 
 ```yaml
 # server (public)
+listen: "0.0.0.0:3000"         # Explicitly expose the HTTP-header forwarding entry
+allowIP: ["203.0.113.30/32"]   # Replace with HTTP callers' egress IPs/CIDRs
 websocket:
   server:
     listen: :3002
+    allowIP: ["198.51.100.20/32"] # Replace with subscriber egress IPs/CIDRs
     users:
       - user: someuser
         pass: SomePass1234567890
@@ -244,10 +247,13 @@ The server starts a raw TCP listening port, bridges by `email` to the subscriber
 
 ```yaml
 # server (public)
-listen: off                   # pure penetration doesn't need local proxy listener, can disable (default :3000 if omitted)
+listen: off                   # pure penetration doesn't need local proxy listener, can disable (default 127.0.0.1:3000, loopback only, if omitted)
 websocket:
   server:
     listen: :3002
+    allowIP:                   # Applies to WebSocket subscribers and raw TCP/UDP forward entries
+      - "198.51.100.20/32"     # Replace with the intranet subscriber's egress IP/CIDR
+      - "203.0.113.30/32"      # Replace with the SSH caller's egress IP/CIDR
     users:
       - user: someuser
         pass: SomePass1234567890

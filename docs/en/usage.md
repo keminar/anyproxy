@@ -4,7 +4,7 @@ anyproxy has three ways to "hand traffic to it". The first two use the same list
 
 ## 1. Explicit proxy (same-port HTTP + SOCKS5, auto-detected)
 
-On the listening port (default `:3000`), anyproxy **auto-detects the protocol per first packet** ([proto/request.go](../proto/request.go)):
+On the listening port (default `127.0.0.1:3000`, loopback only; for LAN/public access configure `listen` explicitly together with `allowIP`), anyproxy **auto-detects the protocol per first packet** ([proto/request.go](../proto/request.go)):
 
 1. **HTTP proxy**: recognizes standard methods (`GET/POST/PUT/HEAD/OPTIONS/DELETE/TRACE` and `CONNECT`). HTTPS goes via `CONNECT` tunnel.
 2. **SOCKS5 proxy**: recognizes the SOCKS5 handshake.

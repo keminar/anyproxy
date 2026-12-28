@@ -43,7 +43,7 @@ sudo -u anyproxy ./anyproxy
 ./anyproxy -h
 ```
 
-> 默认读 `conf/router.yaml`（`-c` 指定其它文件）；监听端口默认 `:3000`，同一端口自动识别 HTTP / SOCKS5 / 原始 TCP，客户端按需选用即可（见 [usage.md](usage.md)）。
+> 默认读 `conf/router.yaml`（`-c` 指定其它文件）；监听端口默认 `127.0.0.1:3000`（只绑本机回环，要局域网/公网访问需显式配置 `listen` 并配 `allowIP`），同一端口自动识别 HTTP / SOCKS5 / 原始 TCP，客户端按需选用即可（见 [usage.md](usage.md)）。
 
 ## 平滑重启
 

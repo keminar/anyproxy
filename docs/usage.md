@@ -4,7 +4,7 @@ anyproxy 有三种「把流量交给它」的方式。前两种在 `mode: proxy`
 
 ## 一、显式代理（同端口 HTTP + SOCKS5，自动识别）
 
-监听端口（默认 `:3000`）上，anyproxy 对每条连接**按首包自动识别协议**（[proto/request.go](../proto/request.go)）：
+监听端口（默认 `127.0.0.1:3000`，只绑本机回环；要局域网/公网访问需显式配置 `listen` 并配 `allowIP`）上，anyproxy 对每条连接**按首包自动识别协议**（[proto/request.go](../proto/request.go)）：
 
 1. **HTTP 代理**：识别标准方法（`GET/POST/PUT/HEAD/OPTIONS/DELETE/TRACE` 与 `CONNECT`）。HTTPS 走 `CONNECT` 隧道。
 2. **SOCKS5 代理**：识别 SOCKS5 握手。

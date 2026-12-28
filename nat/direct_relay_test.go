@@ -3,6 +3,7 @@ package nat
 import (
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -519,14 +520,16 @@ func TestRelayEndToEnd(t *testing.T) {
 	defer stopTarget()
 
 	const (
-		port   = "2223"
-		aEmail = "a@example.com"
-		cEmail = "c@example.com"
-		token  = "relay-e2e-token"
+		port     = "2223"
+		aEmail   = "a@example.com"
+		cEmail   = "c@example.com"
+		vpsEmail = "vps@example.com"
+		token    = "relay-e2e-token"
 	)
 
 	// C: 开 direct.accept, receive.allow 里认 A 的 uuid(中继鉴权复用它)。
 	c := newDirectPeer("test-c", conf.WsClient{
+		Connect: refAddr,
 		Direct:  conf.DirectSettings{Accept: true},
 		Receive: conf.ClientReceive{Allow: []conf.AllowedSender{{Email: aEmail, UUID: testUUIDA}}},
 	}, map[string]string{port: target})
@@ -559,12 +562,20 @@ func TestRelayEndToEnd(t *testing.T) {
 	vps.registerRelayLeg(token, aEmail, []directCandidate{{Addr: peerEndpoint(a), Source: candSrcReflectV6}})
 	vps.registerRelayLeg(token, cEmail, []directCandidate{{Addr: peerEndpoint(c), Source: candSrcReflectV6}})
 
-	// C 登记中继凭证(模拟 B 经 relay d_punch 交给它的: 标 relay + 发起方 email)。
-	issueTestProofToken(c, token, port, aEmail)
-
-	// forwardLoop 只往已学到的地址转发: 复现生产环境里 C 收到 relay d_punch 后会做的
-	// punchOnly, 让 VPS 先学到 C 的真实地址, A 的 QUIC Initial 到达时才有地方可转。
-	c.punchOnly(token, []directCandidate{{Addr: eAddr, Source: candSrcReflectV6}})
+	// 模拟 B 的中继交接，C 走实际的凭证登记和打洞流程。
+	carrier := newTestBrokerClient(t, newTestBrokerHub(t), cEmail)
+	c.setClient(carrier)
+	body, err := encodeDirect(DirectPunch{
+		PeerAddr: eAddr, Token: token, Tag: port, Email: aEmail, Relay: true, VPSEmail: vpsEmail,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.onPunch(carrier, &Message{ID: 1, Method: METHOD_DIRECT_PUNCH, Body: body})
+	ready := decodeDirectMsg[DirectReady](t, recvDirectMsg(t, carrier.send, METHOD_DIRECT_READY))
+	if ready.Err != "" {
+		t.Fatalf("relay handoff rejected: %s", ready.Err)
+	}
 	time.Sleep(200 * time.Millisecond)
 
 	// A 拨号到中继端点 E, TLS 期望 C 的指纹; QUIC 经 VPS 盲转发在 A<->C 端到端完成。
@@ -580,6 +591,10 @@ func TestRelayEndToEnd(t *testing.T) {
 	if !sess.authenticated.Load() {
 		t.Fatal("new peer did not advertise data stream ready ACK support")
 	}
+	out := new(syncBuffer)
+	oldOut := log.Writer()
+	log.SetOutput(out)
+	t.Cleanup(func() { log.SetOutput(oldOut) })
 	stream, err := a.openDataStream(sess, port)
 	if err != nil {
 		t.Fatalf("open data stream: %v", err)
@@ -598,6 +613,19 @@ func TestRelayEndToEnd(t *testing.T) {
 	if string(got) != want {
 		t.Fatalf("echo mismatch through relay: got %q want %q", got, want)
 	}
+	host, _, err := net.SplitHostPort(eAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.Contains(line, "nat direct target") &&
+			strings.Contains(line, fmt.Sprintf(" email=%q transport_ip=%q ", aEmail, host)) &&
+			strings.Contains(line, ` result="connected" `) &&
+			strings.Contains(line, fmt.Sprintf(" vps_email=%q", vpsEmail)) {
+			return
+		}
+	}
+	t.Fatalf("missing target log for the relayed connection: %s", out.String())
 }
 
 // TestRelayAuthRejectsWrongUUID 中继鉴权: A 的 uuid 与 C 的 receive.allow 对不上时, 首条流

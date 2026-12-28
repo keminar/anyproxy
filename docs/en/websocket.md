@@ -19,7 +19,7 @@ One process can simultaneously be a normal proxy + server/subscriber (the listen
 
 ## Exposing only one port: subscriber reaches B's own websocket.server via B's proxy
 
-Normally the server (B) must separately expose the `websocket.server.listen` port. But B has already exposed its core proxy port (`listen`/`-l`, default `:3000`) — and that proxy itself can CONNECT/SOCKS5 to any target, including B's own loopback address. So the subscriber can instead "first connect to B's already-exposed proxy port, then have that proxy make one more hop to B's locally-bound, non-exposed `websocket.server`", and B only needs to keep one public port open:
+Normally the server (B) must separately expose the `websocket.server.listen` port. But B has already exposed its core proxy port (`listen`/`-l`, must be bound to a public/internal address explicitly; the default binds only `127.0.0.1:3000` loopback, and an empty allowlist only permits local sources, so this path requires B to configure `listen`, `allowIP` explicitly) — and that proxy itself can CONNECT/SOCKS5 to any target, including B's own loopback address. So the subscriber can instead "first connect to B's already-exposed proxy port, then have that proxy make one more hop to B's locally-bound, non-exposed `websocket.server`", and B only needs to keep one public port open:
 
 ```
 subscriber ──HTTP CONNECT / SOCKS5──▶ B's proxy port (exposed, e.g. :3000)
@@ -30,6 +30,8 @@ subscriber ──HTTP CONNECT / SOCKS5──▶ B's proxy port (exposed, e.g. :3
 
 ```yaml
 # B
+listen: "0.0.0.0:3000"
+allowIP: ["198.51.100.20/32"] # Replace with the subscriber's actual egress IP/CIDR
 websocket:
   server:
     listen: "127.0.0.1:8080"   # bound to loopback only, not exposed to the outside
@@ -38,10 +40,10 @@ websocket:
 websocket:
   client:
     connect: "127.0.0.1:8080"        # that loopback address of B above (only reachable through the proxy)
-    proxy: "http://<B's public IP>:3000"  # B's already-exposed proxy port; socks5:// also works
+    proxy: "http://<B's public IP>:3000"  # B's already-exposed proxy port (B must bind listen to a public address and configure allowIP explicitly); socks5:// also works
 ```
 
-`connect` still holds the target address to connect to (here B's loopback address); `proxy` only tells the local machine "who to go through when connecting to it". A loopback target itself is not subject to B's `allowIP` limit (see the `allowIP` row in "Configuration fields" below), so no separate configuration is needed for this path.
+`connect` holds the target address (B's loopback address); `proxy` selects the proxy used to reach it. B's top-level `allowIP` must permit the subscriber's egress IP at the proxy entry. B then connects to its own WebSocket listener over loopback, which is exempt from `websocket.server.allowIP`, so that separate list can remain empty. Sources forwarded by a trusted reverse proxy must still match the WebSocket allowlist.
 
 ## Two forwarding paths
 
@@ -642,8 +644,8 @@ The `websocket` section ([router.go](../utils/conf/router.go)'s `Websocket`) spl
 | Field | Description |
 |------|-------------|
 | `listen` | websocket listening address, e.g. `:3002` (subscribers connect to its `/ws`). Equivalent to `-ws-listen` |
-| `users` | array of authentication accounts, each `{user, pass, disable}` or `{user, key, disable}` (password/key, choose one); different subscribers use their own accounts, and a single one can be disabled separately, see "Multi-user authentication" / "Key-pair authentication" below. `pass` must be at least 18 chars with both English letters and digits; non-compliant accounts (including those with neither `pass` nor `key` configured) are auto-set to `disable` at load, with the reason logged |
-| `allowIP` | whitelist of client IPs that may connect (CIDR/single IP, **both IPv4 and IPv6 supported**); empty means unrestricted. Judged by **real TCP source** (`r.RemoteAddr`), not trusting spoofable headers like `X-Real-IP`; loopback is always allowed. On hit, rejected immediately, without even doing upgrade. Scope: websocket access, bare TCP forward entry (`forward.listen`), and the UDP reflector for direct |
+| `users` | array of authentication accounts, each `{user, pass, disable}` or `{user, key, disable}` (password/key, choose one; **pass is deprecated, prefer key**); different subscribers use their own accounts, and a single one can be disabled separately, see "Multi-user authentication" / "Key-pair authentication" below. `pass` must be at least 18 chars with both English letters and digits; non-compliant accounts (including those with neither `pass` nor `key` configured) are auto-set to `disable` at load, with the reason logged |
+| `allowIP` | Source IP allowlist (CIDR/single IP, **IPv4 and IPv6 supported**). Empty permits only direct loopback connections; external sources are rejected. Uses the real TCP source unless a configured trusted reverse proxy supplies a valid client IP; forwarded sources must match the list, without a loopback exemption. Unauthorized WebSocket connections are rejected before upgrade. Applies to WebSocket access, bare TCP forward entries (`forward.listen`), UDP relay and the direct UDP reflector. Separate from the top-level proxy entry `allowIP`. To allow ALL sources use `0.0.0.0/0` (plus `::/0` for IPv6 sources); bare `0.0.0.0` is an exact single-IP match and rejects everything |
 | `forward` | array of bare TCP forward entry rules (Path B), each `{listen, email}`, see below |
 
 ### Multi-user authentication
@@ -654,6 +656,7 @@ The server has only one form: the `websocket.server.users` array, each item `{us
 websocket:
   server:
     listen: :3002
+    allowIP: ["198.51.100.20/32"] # Replace with subscriber egress IPs/CIDRs; permit forward clients too. Allow all: ["0.0.0.0/0", "::/0"] (bare 0.0.0.0 is an exact match and rejects everything)
     users:
       - user: dmit
         pass: Tr0ub4dor-and-Battery1
@@ -662,7 +665,7 @@ websocket:
         disable: true   # temporarily disable this account: auth rejects directly, no need to delete config/change password
 ```
 
-Each account is **password or key, choose one** (if both are configured, key is used), see next section. Subscribers fill in the corresponding account in their own `websocket.client.user`/`pass` (or `clients[].user`/`pass`); at auth the server looks up the account info by the `user` the subscriber sent, computing the token (`serveWs` in `nat/conn.go` calls `WsServer.LookupUser` in `utils/conf/router.go`).
+Each account is **password or key, choose one** (if both are configured, key is used), see next section. **`pass` is DEPRECATED** (since 2026-12: the md5 token crosses the plaintext ws where it can be sniffed and replayed within the time window, and the server keeps a login-equivalent secret); new accounts should always use key (`anyproxy -genkey`), and existing accounts should migrate then remove pass. During migration the server logs a deprecation warning at startup for accounts still using pass. Subscribers fill in the corresponding account in their own `websocket.client.user`/`pass` (or `clients[].user`/`pass`); at auth the server looks up the account info by the `user` the subscriber sent, computing the token (`serveWs` in `nat/conn.go` calls `WsServer.LookupUser` in `utils/conf/router.go`).
 
 **Password strength**: `pass` must be at least 18 chars with both English letters and digits. Non-compliant accounts (including those with neither `pass` nor `key`) are auto-set to `disable` at config load, so a weak/empty password account isn't silently allowed — the server log prints a line explaining which account and why it was disabled. This check is only done on the server, not on the subscriber (`websocket.client(s).pass` being weak doesn't stop the subscriber from using it to connect), so a new-version subscriber can still connect to an un-upgraded old server (or an account whose password hasn't been made compliant yet), and won't fail to dial just because the local check rejected it first — the server-side check is sufficient. Accounts using `key` for challenge-response are not subject to this limit.
 
@@ -676,7 +679,7 @@ Each account is **password or key, choose one** (if both are configured, key is 
 | `host` | the `Host` header/domain for `connect` (needed when going through a TLS gateway; can be the server IP if none) |
 | `proxy` | the upstream HTTP/SOCKS5 proxy to go through, format `scheme://host:port` (`socks5://` or `http://`). Used when `connect` is an intranet/loopback address not directly reachable, see "Exposing only one port". If not set, connects directly to `connect` as before |
 | `user` | authentication user, **must match the server** |
-| `pass` | authentication password, **must match the server**; participates in token computation, missing it causes auth failure. Choose one with `key`. The server requires it to be at least 18 chars with both English letters and digits, but this strength check is only done on the server — the local machine doesn't judge, and a weak password is still used to initiate connection, so a new-version subscriber can still connect to an un-upgraded old server |
+| `pass` | authentication password (**DEPRECATED, prefer `key`**), **must match the server**; participates in token computation, missing it causes auth failure. Choose one with `key`; key wins when both are set. The server requires it to be at least 18 chars with both English letters and digits, but this strength check is only done on the server — the local machine doesn't judge, and a weak password is still used to initiate connection, so a new-version subscriber can still connect to an un-upgraded old server |
 | `key` | authentication private key (generated by `anyproxy -genkey`), choose one with `pass`, uses key if both configured; the corresponding public key is configured in the server's `users[].key` |
 | `email` | this subscriber's identity, used for server/peer location (HTTP path assistance, TCP path matches `server.forward.email` by it, file transfer `-to`/`receive.allow` look up by it). Non-empty, itself not part of authentication nor a security boundary |
 | `uuid` | the identity credential of this config, used for end-to-end peer authentication and not sent to B. **Cannot be configured in the config file**: auto-generated at startup and persisted to a hidden file with the same directory and name as the config file (`router.yaml` → `.router.uuid`), unchanged on restart; `-c` pointing at different config files gives independent ones, not shared. Read the state file locally, transfer securely to the peer and fill into its `receive.allow[].uuid`. See "File transfer" |
@@ -786,7 +789,7 @@ Each element is a complete independent `WsClient` (same struct as a single `webs
 | Field | Description |
 |------|-------------|
 | `listen` | local entry listening address, e.g. `:13389`; `:13389` binds `[::]` dual-stack, IPv4 clients also connect. May carry protocol prefix `tcp://`(default, optional)/`udp://`/`both://`, e.g. `both://127.0.0.1:13389` — the two protocols take different carriers on QUIC (stream / datagram), see "TCP and UDP" below; `both://` is common for RDP |
-| `allowIP` | Optional source IP allowlist for TCP/UDP traffic to this `listen`, e.g. `["127.0.0.1", "::1", "192.168.1.0/24"]`. Accepts IPv4, IPv6 and CIDR. Omit it or use `[]` for no restriction. Non-loopback listeners without this list emit a warning. An invalid entry skips the listener rule and logs an error. This does not replace receiver authorization |
+| `allowIP` | Optional source IP allowlist for TCP/UDP traffic to this `listen`, e.g. `["127.0.0.1", "::1", "192.168.1.0/24"]`. Accepts IPv4, IPv6 and CIDR. **Omitting it or using `[]` now follows the same secure default as `websocket.server.allowIP`: only loopback (127.0.0.1/::1) is permitted; external sources are rejected.** To allow ALL sources use `0.0.0.0/0` (plus `::/0` for IPv6); bare `0.0.0.0` is an exact single-IP match and rejects everything. A non-loopback listener with an empty list logs a warning that external clients will be rejected. An invalid entry skips the listener rule and logs an error. This does not replace receiver authorization |
 | `forward.email` | connect directly to the subscriber with this email (i.e. C, must match another subscriber under this `server` connection) |
 | `forward.tag` | tells C which rule in its own `client.forward[]` to use, matched by `tag`; **not** the intranet target port to dial, nor the `listen` port above — it was never a port number at all, just a string selector (this field used to be called `forwardPort`, typed `uint16`, easily mistaken for a port; it has since been renamed to `tag`, typed `string`). Deliberately designed as a whitelist index: without it, A could make C forward to any intranet target C has configured just by `email`; with it, C only accepts tags listed in its own `forward`, and unlisted ones are rejected |
 | `via` | optional. Fill a public VPS's email (that VPS needs `direct.relay` on), then blindly forward to `email` (final target C) through it, rather than direct; empty = direct. Fits A, C both behind restricted CGNAT unable to punch to each other but each able to reach the VPS, see "Blind forwarding relay via VPS" |
@@ -845,7 +848,7 @@ Bottom line: **file transfer (`-send`/`-recv`) is end-to-end encrypted regardles
 - **`user`/`pass` mismatch between the two ends** → subscriber token verification fails, can't connect. `pass` must be configured on both ends (old doc examples once omitted the subscriber's `pass`); the subscriber's `user` must be findable in the server's `server.users` and that entry not set to `disable: true`, otherwise it reports `user err`.
 - **`email` mismatch** → on bare TCP forward the server log shows `no forward ... no subscriber for email ...`. The server's `server.forward.email` must equal some subscriber's `client.email`.
 - **Clock skew > 300s** → auth failure, the subscriber receives `xtime err: your clock differs from the server by Ns ...` (with the actual skew). Keep both ends' time synced, or **switch to key-pair authentication** (above), which doesn't look at the clock.
-- **Blocked by the server's `allowIP`** → subscriber log `ws connect err: ... (server replied 403 Forbidden ...)`. Note IPv6 addresses rotate (RFC 4941 temporary addresses), so the whitelist should use prefix ranges rather than single addresses.
+- **Blocked by the server's `allowIP`** → subscriber log `ws connect err: ... (server replied 403 Forbidden ...)`. Note IPv6 addresses rotate (RFC 4941 temporary addresses), so the whitelist should use prefix ranges rather than single addresses. For troubleshooting you can temporarily set `["0.0.0.0/0", "::/0"]` to allow everything and confirm it is the whitelist blocking (remember to revert afterwards).
 - **Subscriber only trusts the whitelist**: it only dials the hard-coded `target` in its own `forward`, and unmapped `tag`s are rejected outright — even if someone randomly connects to the server entry port they can't get into the intranet. **`forward[].tag` must string-equal the server's corresponding `forward[].tag`** (e.g. both written as `ssh`), unrelated to any port number — whether the server's `listen` binds `:2224` or some other port has no numeric relationship to the string filled in here on the subscriber side, and changing `listen` doesn't require changing the subscriber config to match; mistaking the tag for a port number (e.g. copying the digits from `listen`) is the most common misconfig. The reason for this rejection is returned to the server via `METHOD_CLOSE`, reflected in the server's `nat forward closed ... reason=peer close: no forward target for entry tag "xxx"` line, so no need to dig through the subscriber's local logs; old anyproxy versions lacked this return, and the server only saw the symptom (`up=19 down=0 dur=0s reason=...connection reset by peer`, the client sent the handshake packet but received nothing, disconnecting soon after).
 - **UDP relay's first packet is one beat slow**: the upstream is built only on receiving the first datagram, so the first packet waits one B→C→B round trip. RDP retries on its own, no need to worry; a self-written UDP app that doesn't retry should take note.
 - **UDP relay only starts when `listen` carries `udp://`/`both://` prefix**: without the prefix it defaults to `tcp://`, and just configuring `client.forward` is not enough — the entry rule's `listen` must also carry the protocol prefix.

@@ -756,9 +756,7 @@ func TestFileReceiveAllowRequiresMatchingUUID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	// QUIC may deliver the stream reset before the rejection text. Check the
-	// security outcome rather than depending on that transport ordering.
-	if err := a.authenticateSession(sess, token, directFileTag); err == nil || sess.authenticated.Load() {
+	if err := a.authenticateSession(sess, token, directFileTag); err == nil || !strings.Contains(err.Error(), "peer rejected UUID proof") || sess.authenticated.Load() {
 		t.Fatalf("unexpected direct file authentication result: %v", err)
 	}
 	if stream, err := a.openFileStream(sess); err == nil {

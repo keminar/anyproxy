@@ -11,7 +11,7 @@
 本机所有 TCP 流量经 TUN 接管，转发到一个上级 socks5（或 tunnel/http）。三平台通用骨架：
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 log:
   dir: ./logs/
 
@@ -45,7 +45,7 @@ tun:
 大部分直连、少数域名走代理、个别禁止。不开 TUN 时用系统代理/浏览器指向 `:3000`；开 TUN 时同样生效。
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 default:
   target: auto          # 默认：本地能连就本地，不能连转远程
   tcpTarget: remote
@@ -148,7 +148,7 @@ tun:
 用 iptables 把本机流量重定向到 anyproxy，比 TUN 更适合服务器：
 
 ```yaml
-listen: :3000
+listen: 127.0.0.1:3000
 default:
   target: auto
   tcpTarget: remote
@@ -216,9 +216,12 @@ tcpcopy:
 
 ```yaml
 # 服务端（公网）
+listen: "0.0.0.0:3000"         # HTTP 头转发入口需显式对外监听
+allowIP: ["203.0.113.30/32"]   # 替换为 HTTP 请求方出口 IP/CIDR
 websocket:
   server:
     listen: :3002
+    allowIP: ["198.51.100.20/32"] # 替换为订阅端出口 IP/CIDR
     users:
       - user: someuser
         pass: SomePass1234567890
@@ -244,10 +247,13 @@ websocket:
 
 ```yaml
 # 服务端（公网）
-listen: off                   # 纯穿透不需要本机代理监听，可关掉（不写则默认 :3000）
+listen: off                   # 纯穿透不需要本机代理监听，可关掉（不写则默认 127.0.0.1:3000，只绑本机回环）
 websocket:
   server:
     listen: :3002
+    allowIP:                   # 同时约束 WebSocket 订阅接入和裸 TCP/UDP 转发入口
+      - "198.51.100.20/32"     # 替换为内网订阅端的出口 IP/CIDR
+      - "203.0.113.30/32"      # 替换为 SSH 访问者的出口 IP/CIDR
     users:
       - user: someuser
         pass: SomePass1234567890

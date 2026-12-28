@@ -2,6 +2,7 @@ package proto
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -66,6 +67,7 @@ func init() {
 
 // 转发实体
 type tunnel struct {
+	preview  *routePreview
 	req      *Request
 	conn     net.Conn // 后端服务
 	curState int
@@ -352,16 +354,26 @@ func (s *tunnel) buildAddress(dstName, dstIP string, dstPort uint16, addCounter 
 func (s *tunnel) lookup(dstName, dstIP string) (string, cache.DialState) {
 	state := cache.StateNone
 	if dstName != "" {
-		dstIP, state = cache.ResolveLookup.Lookup(s.req.ID, dstName)
+		if s.preview == nil {
+			dstIP, state = cache.ResolveLookup.Lookup(s.req.ID, dstName)
+		} else {
+			dstIP, state = cache.ResolveLookup.Peek(dstName)
+		}
 		if dstIP == "" {
 			s1 := time.Now()
-			upIPs, _ := net.LookupIP(dstName)
+			ctx := context.Background()
+			if s.preview != nil {
+				ctx = s.preview.ctx
+			}
+			upIPs, _ := net.DefaultResolver.LookupIPAddr(ctx, dstName)
 			if time.Since(s1).Seconds() > 1 && config.DebugLevel >= config.LevelLong {
 				log.Println(trace.ID(s.req.ID), "dns look up costtime", time.Since(s1).Seconds())
 			}
 			if len(upIPs) > 0 {
-				dstIP = upIPs[0].String()
-				cache.ResolveLookup.Store(dstName, dstIP, cache.StateNew, time.Duration(10)*time.Minute)
+				dstIP = upIPs[0].IP.String()
+				if s.preview == nil {
+					cache.ResolveLookup.Store(dstName, dstIP, cache.StateNew, 10*time.Minute)
+				}
 				return dstIP, cache.StateNew
 			}
 		}
@@ -432,7 +444,7 @@ func checkDestinationIP(cfg *conf.Router, ip netip.Addr) error {
 		literal, err := netip.ParseAddr(host.Name)
 		if (err == nil && literal.WithZone("").Unmap() == normalized) ||
 			host.Matched(normalized.String(), cfg.Default.Match) || host.Matched(ip.String(), cfg.Default.Match) {
-			return fmt.Errorf("deny destination IP %s", normalized)
+			return fmt.Errorf("%w destination IP %s", errRouteDenied, normalized)
 		}
 	}
 	return nil
@@ -460,7 +472,7 @@ func (s *tunnel) directAddress(cfg *conf.Router, dstName, dstIP string, dstPort 
 	if dnsutil.IsBlackholeIP(ip.Unmap().String()) {
 		return "", "", fmt.Errorf("blackhole IP cannot be dialed directly for %q", dstName)
 	}
-	network, addr := s.buildAddress(dstName, ip.Unmap().String(), dstPort, true)
+	network, addr := s.buildAddress(dstName, ip.Unmap().String(), dstPort, s.preview == nil)
 	return network, addr, nil
 }
 
@@ -478,18 +490,20 @@ func (s *tunnel) handshakeAuthorized(cfg *conf.Router, host conf.Host, proto str
 	// 死循环兜底: 同机 A(TUN)+B(bypass, 仅Linux) 若 bypass 未生效, 句柄会堆积且都指向同一目标,
 	// 全局在传连接冲高后某目标占比过大即判为环路, 拒绝其新连接以解开环路。
 	// 正常应由 mode=bypass 根治, 此为最后防线。
-	guardKey := dstName
-	if guardKey == "" {
-		guardKey = dstIP
-	}
-	guardKey = fmt.Sprintf("%s:%d", guardKey, dstPort)
-	if ok, tripped, keyActive, total := guard.allow(guardKey); !ok {
-		if tripped {
-			log.Println(trace.ID(s.req.ID), fmt.Sprintf("loopguard: circuit open for %s (in-flight %d/%d, suspected proxy loop)", guardKey, keyActive, total))
+	if s.preview == nil {
+		guardKey := dstName
+		if guardKey == "" {
+			guardKey = dstIP
 		}
-		return fmt.Errorf("loopguard: %s dominates in-flight connections", guardKey)
+		guardKey = fmt.Sprintf("%s:%d", guardKey, dstPort)
+		if ok, tripped, keyActive, total := guard.allow(guardKey); !ok {
+			if tripped {
+				log.Println(trace.ID(s.req.ID), fmt.Sprintf("loopguard: circuit open for %s (in-flight %d/%d, suspected proxy loop)", guardKey, keyActive, total))
+			}
+			return fmt.Errorf("loopguard: %s dominates in-flight connections", guardKey)
+		}
+		s.guardKey = guardKey
 	}
-	s.guardKey = guardKey
 
 	var state cache.DialState
 	var confTarget string
@@ -561,13 +575,17 @@ func (s *tunnel) handshakeAuthorized(cfg *conf.Router, host conf.Host, proto str
 	}
 
 	if confTarget == "deny" {
-		err = fmt.Errorf("deny visit %s (%s)", dstName, dstIP)
+		err = fmt.Errorf("%w visit %s (%s)", errRouteDenied, dstName, dstIP)
 		return
 	}
 
 	// target=auto: 本地优先, 先做一次「真正的直连」(非静默探测, 成功即复用该连接)。
 	// 直连成功即结束, 完全不碰代理; 直连失败才降级为 remote 走代理, 并强制远程 DNS。
 	// 记 autoDirectFailed: 直连既已失败, 后面即便代理也挂了也不再重试同一直连(直接失败)。
+	if s.preview != nil {
+		s.preview.result.Port = dstPort
+	}
+
 	autoDirectFailed := false
 	if confTarget == "auto" {
 		if state == cache.StateFail {
@@ -579,6 +597,11 @@ func (s *tunnel) handshakeAuthorized(cfg *conf.Router, host conf.Host, proto str
 				return addressErr
 			}
 			if addressErr == nil {
+				if s.preview != nil {
+					s.preview.result.Kind = "auto"
+					s.preview.selectProxy(cfg, host.Proxy, upstreamProxySpec(cfg))
+					return nil
+				}
 				forName := ""
 				if dstName != "" {
 					forName = " for " + dstName
@@ -609,7 +632,15 @@ func (s *tunnel) handshakeAuthorized(cfg *conf.Router, host conf.Host, proto str
 	// 误伤(local 应始终直连)。proxyServer 保持空, 下方走 else 分支直连。
 	if confTarget != "local" {
 		// 全局代理实时取值以支持热加载: 命令行 -p(固定) 优先于配置 default.proxy(可热改)。
-		globalSpec := config.IfEmptyThen(config.ProxyCmdline, cfg.Default.Proxy, "")
+		globalSpec := upstreamProxySpec(cfg)
+		if s.preview != nil && (host.Proxy != "" || isMultiProxySpec(globalSpec)) {
+			s.preview.result.Kind = "candidates"
+			if confDNS != "remote" && dstIP == "" {
+				s.preview.result.Kind = "candidates_dns"
+			}
+			s.preview.selectProxy(cfg, host.Proxy, globalSpec)
+			return nil
+		}
 		proxyConfigured := host.Proxy != "" || globalSpec != ""
 		// localFallback: 链路上出现过 " local" 后缀, 代理都不通时「显式允许」走本地直连。
 		localFallback := false
@@ -663,7 +694,9 @@ func (s *tunnel) handshakeAuthorized(cfg *conf.Router, host conf.Host, proto str
 	// 的监听器被再次转发, 形成应用层死循环(现象: PROXY 127.0.0.1:<监听端口> 反复出现)。
 	// 当作无代理处理, 走直连(TUN 模式下由出向 socket 的 IP_UNICAST_IF 逃出), 避免空转; 并限流告警提示改配置。
 	if proxyServer != "" && proxyPort > 0 && isSelfProxy(proxyServer, proxyPort) {
-		logSelfProxy(s.req.ID, proxyServer, proxyPort)
+		if s.preview == nil {
+			logSelfProxy(s.req.ID, proxyServer, proxyPort)
+		}
 		proxyServer, proxyPort = "", 0
 	}
 	// 黑洞 IP 必须经代理出去: 走到这里仍无可用代理, 直连只会连向不可路由的哨兵 IP,
@@ -685,10 +718,19 @@ func (s *tunnel) handshakeAuthorized(cfg *conf.Router, host conf.Host, proto str
 			targetNet, targetAddr = s.buildAddress("", dstIP, dstPort, false)
 		}
 		if targetAddr == "" || targetAddr[0] == ':' {
-			err = errors.New("target host is empty")
+			err = errEmptyTargetHost
 			return
 		}
 
+		if s.preview != nil {
+			label := proxyEndpointLabel(proxyScheme, proxyServer, proxyPort)
+			if label == "" {
+				return errors.New("invalid upstream proxy")
+			}
+			s.preview.result.Kind = "proxy"
+			s.preview.result.Proxies = []string{proxyPreviewLabel(cfg, label)}
+			return nil
+		}
 		network, connAddr := s.buildAddress(proxyServer, "", proxyPort, false)
 		// 统计以最终目标为主, 附带经由的上级代理(而非只记代理地址), 便于识别真实下载地址
 		s.registerCounter(dstName, dstIP, dstPort, fmt.Sprintf("%s:%d", proxyServer, proxyPort))
@@ -718,6 +760,10 @@ func (s *tunnel) handshakeAuthorized(cfg *conf.Router, host conf.Host, proto str
 		network, connAddr, addressErr := s.directAddress(cfg, dstName, dstIP, dstPort)
 		if addressErr != nil {
 			return addressErr
+		}
+		if s.preview != nil {
+			s.preview.result.Kind = "direct"
+			return nil
 		}
 		if dstName == "" {
 			log.Println(trace.ID(s.req.ID), fmt.Sprintf("direct to %s%s", connAddr, routeTag))
@@ -781,7 +827,7 @@ func logSelfProxy(id uint, server string, port uint16) {
 //	"local": 忽略代理走本地直连(调用方把 proxyServer 置空)
 //	"deny" : 拒绝请求
 //	""     : 无后缀, 由调用方决定(host 情况回退全局代理)
-func resolveProxySpec(id uint, spec string) (scheme, server string, port uint16, opName string, ok bool) {
+func splitProxySpec(spec string) (items []string, opName string) {
 	switch {
 	case strings.HasSuffix(spec, " local"):
 		opName = "local"
@@ -790,7 +836,12 @@ func resolveProxySpec(id uint, spec string) (scheme, server string, port uint16,
 		opName = "deny"
 		spec = strings.TrimSpace(strings.TrimSuffix(spec, " deny"))
 	}
-	for _, one := range strings.Split(spec, ",") {
+	return strings.Split(spec, ","), opName
+}
+
+func resolveProxySpec(id uint, spec string) (scheme, server string, port uint16, opName string, ok bool) {
+	items, opName := splitProxySpec(spec)
+	for _, one := range items {
 		one = strings.TrimSpace(one)
 		if one == "" {
 			continue
@@ -947,9 +998,19 @@ func (s *tunnel) isAllowedWithConfig(cfg *conf.Router, allows []string) (string,
 	if config.TUNSelfIP != "" && s.inboundIP == config.TUNSelfIP {
 		return "", true
 	}
+	// Linux OUTPUT REDIRECT can preserve a physical-interface source address.
+	// Trust exact local interface addresses for both redirected and explicit
+	// proxy connections, without exempting other hosts on the same subnet.
+	if isLocalInterfaceSource(s.inboundIP) {
+		return "", true
+	}
 
 	if len(allows) == 0 && len(cfg.AllowIP) == 0 {
-		return "", true
+		// 安全默认(2026-12): 白名单为空时不再全放行——等价于把代理入口对公网裸奔,
+		// 会被扫描器当天当免费代理用。只放行上方已判过的本机流量,
+		// 非本机来源一律拒绝; 要局域网/公网访问必须显式配 allowIP。
+		allowIPEmptyDenyHint()
+		return s.inboundIP, false
 	}
 
 	userIP := net.ParseIP(s.inboundIP)
@@ -961,6 +1022,15 @@ func (s *tunnel) isAllowedWithConfig(cfg *conf.Router, allows []string) (string,
 		}
 	}
 	return s.inboundIP, false
+}
+
+// allowIPEmptyDenyHint 因"白名单为空只放行本机"而拒绝时的提示, 每个进程只打一次。
+var allowIPEmptyDenyHintOnce sync.Once
+
+func allowIPEmptyDenyHint() {
+	allowIPEmptyDenyHintOnce.Do(func() {
+		log.Println("allowIP is empty: only local sources are permitted (loopback/TUN self IP, plus exact local interface IPs on Linux); non-local sources are rejected. If LAN/public access is intended, set allowIP (CIDR) in router.yaml")
+	})
 }
 
 // iPInCIDR 判断IP地址是否在指定的CIDR范围内,支持ipv4和ipv6

@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -102,21 +103,29 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 	}
 	var p DirectPunch
 	if err := decodeDirect(msg.Body, &p); err != nil {
-		d.logf("bad punch: %v", err)
+		d.logf("bad punch: %v (bad punch payload)", err)
 		reply(DirectReady{Err: "bad punch payload"})
 		return
+	}
+	// 拒绝先落一行普通级日志再回给 A: A 端(新版)会原样展示这些原因或映射后的固定
+	// 短语, C 端必须有同样的记录, 两端日志才能逐条对上。原因都是固定短语或本机
+	// 传输错误, 不含 UUID/token 等凭据。
+	rejectReady := func(reason string) {
+		// Email 来自消息体, 用 %q 转义以防换行伪造日志行; reason 同样加引号。
+		d.logf("direct request from %q rejected: %q", p.Email, reason)
+		reply(DirectReady{Err: reason})
 	}
 	peerCands := mergeCandidates(p.PeerAddrs, p.PeerAddr)
 	lanOnly := len(p.LAN) != 0
 	if lanOnly {
 		if p.Relay || msg.ID == 0 || len(peerCands) != 0 {
-			reply(DirectReady{Err: "invalid LAN punch"})
+			rejectReady("invalid LAN punch")
 			return
 		}
 		peerCands = p.LAN
 	}
 	if p.Token == "" || len(peerCands) == 0 {
-		reply(DirectReady{Err: "incomplete punch"})
+		rejectReady("incomplete punch")
 		return
 	}
 	// The legacy broker sends VPS leg registrations without a request ID:
@@ -129,36 +138,35 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 		return
 	}
 	if p.Email == "" || c == nil || c != d.client() || c.isClosed() {
-		reply(DirectReady{Err: "missing authenticated broker handoff for QUIC UUID proof"})
+		rejectReady("missing authenticated broker handoff for QUIC UUID proof")
 		return
 	}
 	if !d.cfg.Direct.Accept {
-		reply(DirectReady{Err: "direct.accept is not enabled on this peer"})
+		rejectReady("direct.accept is not enabled on this peer")
 		return
 	}
 	// Reject unlisted senders before starting the listener. This is only a
 	// precheck: the auth stream must still prove the current local credential.
 	uuid, ok := d.receiveFor(c).Lookup(p.Email)
 	if !ok || !conf.IsValidUUID(uuid) {
-		reply(DirectReady{Err: "initiator is not authorized by receive.allow"})
+		rejectReady("initiator is not authorized by receive.allow")
 		return
 	}
 	// 打洞包加密准备: 密钥从 token 派生(见 deriveDirectSessionKeys), 不依赖 uuid/receive.allow。
 	if errMsg := d.prepareDirectCrypto(p.Token, p.Encrypt, false); errMsg != "" {
-		d.debugf("punch from email %s: %s", p.Email, errMsg)
-		reply(DirectReady{Err: errMsg})
+		rejectReady(errMsg)
 		return
 	}
 	// 按需起监听: 没起过就现起, 起着就复用。
 	if err := d.ensureAccept(); err != nil {
-		reply(DirectReady{Err: fmt.Sprintf("cannot start quic listener: %v", err)})
+		rejectReady(fmt.Sprintf("cannot start quic listener: %v", err))
 		return
 	}
 	var myCands []directCandidate
 	if lanOnly {
 		myCands = d.lanCandidates()
 		if len(myCands) == 0 {
-			reply(DirectReady{Err: "no configured LAN endpoint"})
+			rejectReady("no configured LAN endpoint")
 			return
 		}
 	} else {
@@ -166,14 +174,18 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
 		var err error
 		myCands, err = d.gatherCandidates()
 		if err != nil {
-			reply(DirectReady{Err: fmt.Sprintf("cannot determine my own endpoints: %v", err)})
+			rejectReady(fmt.Sprintf("cannot determine my own endpoints: %v", err))
 			return
 		}
 		d.setMyCandidates(myCands)
 	}
 	d.touchAccept()
 
-	d.tokens.putEntry(p.Token, directTokenEntry{tag: p.Tag, email: p.Email, client: c})
+	entry := directTokenEntry{tag: p.Tag, email: p.Email, client: c}
+	if p.Relay && p.VPSEmail != "" {
+		entry.vpsEmail, entry.vpsEndpoints = p.VPSEmail, peerCands
+	}
+	d.tokens.putEntry(p.Token, entry)
 	// 朝对端的**所有**候选各连发几个打洞包, 不等回执: C 这侧不需要知道哪条更快(择优是
 	// A 做的), 只需要把每条路上的返回通道开出来。等回执会白白拖住 ready, 让 A 多等近一秒。
 	//
@@ -358,7 +370,16 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 		_ = stream.SetWriteDeadline(time.Now().Add(2 * relayAuthWait))
 	}
 	if err := dc.authorize(stream, head); err != nil {
-		d.debugf("stream from %s: rejected (%v)", remote, err)
+		if errors.Is(err, errUUIDProofMismatch) {
+			// 此时发起端已提交证明并等待两个字节的确认。只回固定状态码。
+			if _, writeErr := stream.Write([]byte{directRejectACK, directUUIDProofRejected}); writeErr != nil {
+				d.debugf("UUID proof rejection to %s failed: %v", remote, writeErr)
+			}
+		}
+		// 普通级: A 端(新版)会把鉴权失败的原因直接展示或映射为固定短语, C 端
+		// 必须有同样的记录, 两端日志才能逐条对上。原因都是固定短语或本机传输
+		// 错误, 不含 UUID/token 等凭据。
+		d.logf("stream from %s rejected: %v", remote, err)
 		return
 	}
 	if head.Kind == directStreamAuth {
@@ -369,14 +390,22 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 		}
 		return
 	}
+	// 鉴权后的应用流共用一个日志 ID，连接结果只记一次，关闭时补充流量统计。
+	id := uint(forwardInc.ID())
 	// Keep the connection scoped to the tag and operation class authorized at setup.
 	isFile := head.Kind == directStreamFile || head.Kind == directStreamPull
 	if head.Tag != dc.tag || (isFile != (head.Tag == directFileTag)) || (!isFile && (head.Kind != directStreamData || !head.Ready)) {
+		if head.Kind == directStreamData {
+			dc.logTarget(id, remote, head.Tag, "", "failed", "stream does not match authorized tag, operation, or protocol")
+		}
 		rejectDirectFlow(stream, head, "stream does not match the authorized tag, operation, or protocol")
 		return
 	}
 	cfg, sender, err := dc.currentSender()
 	if err != nil {
+		if head.Kind == directStreamData {
+			dc.logTarget(id, remote, head.Tag, "", "failed", err.Error())
+		}
 		rejectDirectFlow(stream, head, err.Error())
 		return
 	}
@@ -396,27 +425,26 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
 	// 对端只能到达本机明确开放的目标。
 	target, ok := d.forward[head.Tag]
 	if !ok {
+		dc.logTarget(id, remote, head.Tag, "", "failed", "no forward target for requested tag")
 		reason := fmt.Sprintf("no forward target for tag %q", head.Tag)
-		d.debugf("stream from %s: %s, rejected", remote, reason)
 		rejectDirectFlow(stream, head, reason)
 		return
 	}
 
-	id := uint(forwardInc.ID())
 	start := time.Now()
 	targetConn, err := bypassDial("tcp", target, 5*time.Second)
 	if err != nil {
 		reason := fmt.Sprintf("dial %s failed: %v", target, err)
-		d.debugf("stream from %s: %s", remote, reason)
+		dc.logTarget(id, remote, head.Tag, target, "failed", err.Error())
 		rejectDirectFlow(stream, head, reason)
 		return
 	}
 	defer targetConn.Close()
 	if _, err := stream.Write([]byte{directAuthACK}); err != nil {
-		d.debugf("data ready ack to %s failed: %v", remote, err)
+		dc.logTarget(id, remote, head.Tag, target, "failed", "send ready acknowledgement: "+err.Error())
 		return
 	}
-	log.Println(trace.ID(id), "nat direct accept")
+	dc.logTarget(id, remote, head.Tag, target, "connected", "")
 
 	up, down := directCopy(stream, targetConn)
 	dur := time.Since(start)

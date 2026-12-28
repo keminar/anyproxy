@@ -84,7 +84,7 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist) 
 		d.logf("direct entry listen %s failed: %v", r.Listen, err)
 		return
 	}
-	allowIP.warnIfOpen("tcp", ln.Addr().(*net.TCPAddr).IP)
+	allowIP.warnEmptyAllowIP("tcp", ln.Addr().(*net.TCPAddr).IP)
 	if r.UsesWebSocketRelay() {
 		d.logf("websocket TCP entry listening on %s", r.Listen)
 	} else {
@@ -98,16 +98,16 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist) 
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		if len(allowIP) > 0 {
-			var src netip.Addr
-			if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
-				src = addr.AddrPort().Addr()
-			}
-			if !allowIP.allows(src) {
-				_ = conn.Close()
-				deniedLog.denied("tcp", src)
-				continue
-			}
+		// 空名单现在也走判定: 只放行回环, 外部来源被拒。白名单的 TCP 分支
+		// 原先只在 len>0 时检查, 必须去掉那个门, 否则空名单等于全放行。
+		var src netip.Addr
+		if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+			src = addr.AddrPort().Addr()
+		}
+		if !allowIP.allows(src) {
+			_ = conn.Close()
+			deniedLog.denied("tcp", src)
+			continue
 		}
 		go d.handleEntry(conn, r)
 	}
@@ -130,7 +130,8 @@ func (d *directPeer) handleEntry(conn net.Conn, r conf.ClientDirect) {
 
 	sess, stream, err := d.openStream(r)
 	if err != nil {
-		log.Println(trace.ID(id), fmt.Sprintf("nat direct entry failed: %T", err))
+		log.Println(trace.ID(id), "nat direct entry failed:", directEntryFailureReason(err))
+		d.debugf("direct entry failure details: %v", err)
 		return
 	}
 	defer stream.Close()
@@ -389,6 +390,9 @@ func (d *directPeer) authenticateSession(sess *directSession, token, tag string)
 	var ack [2]byte
 	if _, err := io.ReadFull(stream, ack[:]); err != nil {
 		return fmt.Errorf("peer did not acknowledge UUID proof and stream readiness: %w", err)
+	}
+	if ack == [2]byte{directRejectACK, directUUIDProofRejected} {
+		return errors.New("peer rejected UUID proof; check this machine's registered UUID and sync the peer's receive.allow")
 	}
 	if ack != [2]byte{directAuthACK, directCapReadyACK} {
 		return errors.New("peer returned invalid UUID proof/readiness acknowledgement")
@@ -806,6 +810,27 @@ func (d *directPeer) openDataStream(sess *directSession, tag string) (*quic.Stre
 // 重建连接, 那只会白白重打一次洞, 下一条流照样被拒。
 type directRejectedError struct {
 	reason string
+}
+
+// 常规日志不回显对端传来的自由文本（拨号目标地址、tag）。对端拒绝以外的原因都是
+// 本机产生的（信令、打洞、QUIC 拨号、超时），文本里只有本机配置里已有的身份与
+// 端点信息，没有 UUID/token 等凭据（token 只出现在 debugf），直接输出即可——
+// 排障不必每次都开 debug。
+func directEntryFailureReason(err error) string {
+	var rejected *directRejectedError
+	if !errors.As(err, &rejected) {
+		return err.Error()
+	}
+	switch {
+	case strings.HasPrefix(rejected.reason, "no forward target for tag "):
+		return "peer rejected: no forward target for requested tag"
+	case strings.HasPrefix(rejected.reason, "dial ") && strings.Contains(rejected.reason, " failed:"):
+		return "peer rejected: target service connection failed"
+	case rejected.reason == "stream does not match the authorized tag, operation, or protocol":
+		return "peer rejected: stream does not match authorized tag, operation, or protocol"
+	default:
+		return "peer rejected: admission denied; see debug log"
+	}
 }
 
 func (e *directRejectedError) Error() string {

@@ -123,7 +123,7 @@ On a new machine without a config file and unsure of the format, first generate 
 
 ## Proxy settings
 
-Client proxy settings: point your OS / browser proxy at the anyproxy listen port (default `:3000`; the same port serves both SOCKS5 and HTTP, pick whichever the client supports).
+Client proxy settings: point your OS / browser proxy at the anyproxy listen port (default `127.0.0.1:3000`, loopback only; the same port serves both SOCKS5 and HTTP. For LAN/public access configure `listen` explicitly together with `allowIP`).
 
 - System-wide global proxy: Linux — [docs/deployment.md](docs/en/deployment.md#linux-iptables-global-proxy) (iptables dedicated user + owner rules); all platforms TUN — [docs/tun-features.md](docs/en/tun-features.md).
 - Quick check: `curl -x socks5://127.0.0.1:3000 https://ifconfig.me` and see whether the egress IP changed.

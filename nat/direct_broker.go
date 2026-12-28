@@ -362,7 +362,9 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
 		return
 	}
 	handedOff = true
-	directDebugf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
+	// 普通级: 中继会话的开始/结束事件要在 B 本地留下审计记录, 与 VPS 的
+	// opened/closed binding、A/C 端的连接日志逐条对上。失败路径见 failRelay。
+	log.Printf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
 }
 
 // onRelayReady 分派中继会话里两类 d_ready: VPS 报回的中继端点 E(role=open), C 报回的候选
@@ -402,8 +404,9 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 				shortToken(rs.token), eCands, rs.aEmail)
 		}
 		// 让 C 朝 E 打洞(Relay=true: C 立即打并发 nudge)并回自己的候选+指纹(role=punchC)。
+		// onReady 已核对回执来自本次登记的 VPS 连接，日志身份取该连接的 email。
 		punch := DirectPunch{PeerAddrs: eCands, PeerAddr: firstAddr(eCands), Token: rs.token,
-			Tag: rs.tag, Email: rs.aEmail, Encrypt: rs.encrypt, Relay: true}
+			Tag: rs.tag, Email: rs.aEmail, Encrypt: rs.encrypt, Relay: true, VPSEmail: c.Email}
 		body, err := encodeDirect(punch)
 		if err != nil {
 			fail("server encode relay punch failed")
@@ -448,6 +451,8 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
 		} else {
 			rs.signal.finish("failed", true)
 		}
+		log.Printf("nat direct relay: session %s -> %s via %s established (token %s)",
+			rs.aEmail, rs.cEmail, rs.vpsEmail, shortToken(rs.token))
 		directDebugf("nat direct relay: session %s ready, offered endpoint %v to %s", shortToken(rs.token), rs.endpoint, rs.aEmail)
 	}
 }
@@ -486,6 +491,10 @@ func (b *directBroker) dropRelay(token string) {
 
 // failRelay 中继会话任一步失败: 回错误给 A, 并摘除会话。按直连一贯约定直接失败、不兜底。
 func (b *directBroker) failRelay(rs *relaySession, reason string, targetResponded bool) {
+	// 普通级: A 端(新版)会原样展示 reason, B 端必须有同样的记录, 三端日志才能逐条
+	// 对上。reason 均为固定短语或参与者 email, 不含 UUID/token。
+	log.Printf("nat direct relay: session %s -> %s via %s failed: %s (token %s)",
+		rs.aEmail, rs.cEmail, rs.vpsEmail, reason, shortToken(rs.token))
 	b.dropRelay(rs.token)
 	rs.signal.finish("failed", targetResponded)
 	replyOffer(rs.asker, rs.askerID, DirectOffer{Err: reason})

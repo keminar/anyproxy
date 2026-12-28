@@ -123,7 +123,7 @@ make all
 
 ## 代理设置
 
-客户端代理设置：把操作系统 / 浏览器的代理指向 anyproxy 监听端口（默认 `:3000`，同一端口同时支持 SOCKS5 与 HTTP，客户端按需选一种即可）。
+客户端代理设置：把操作系统 / 浏览器的代理指向 anyproxy 监听端口（默认 `127.0.0.1:3000`，只绑本机回环，同一端口同时支持 SOCKS5 与 HTTP；要局域网/公网访问需显式配置 `listen` 并配 `allowIP`）。
 
 - 系统级全局代理：Linux 见 [docs/deployment.md](docs/deployment.md#linux-iptables-全局代理)（iptables 专用用户 + owner 规则）；全平台 TUN 见 [docs/tun-features.md](docs/tun-features.md)。
 - 临时验证：浏览器装个 SwitchyOmega 之类的插件切到 anyproxy 端口，或命令行 `curl -x socks5://127.0.0.1:3000 https://ifconfig.me` 看出口 IP 是否变化。

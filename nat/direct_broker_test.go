@@ -88,8 +88,17 @@ func newRelayBrokerFixture(t *testing.T, twoPhase bool) (*directBroker, *relaySe
 func TestRelayTwoPhasePushesEndpointAheadOfFingerprint(t *testing.T) {
 	b, rs, a, vps, c, e, cCands := newRelayBrokerFixture(t, true)
 
-	openID := b.trackRelay(rs, relayRoleOpen)
-	b.onRelayReady(vps, b.take(openID), DirectReady{Candidates: e})
+	openID := b.trackRelay(rs, relayRoleOpen, vps)
+	readyBody, err := encodeDirect(DirectReady{Candidates: e})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := &Message{ID: openID, Method: METHOD_DIRECT_READY, Body: readyBody}
+	b.onReady(a, ready)
+	if len(c.send) != 0 {
+		t.Fatal("the initiator must not be able to answer for the VPS")
+	}
+	b.onReady(vps, ready)
 
 	early := decodeDirectMsg[DirectOffer](t, recvDirectMsg(t, a.send, METHOD_DIRECT_OFFER))
 	if !early.EndpointOnly {
@@ -104,13 +113,13 @@ func TestRelayTwoPhasePushesEndpointAheadOfFingerprint(t *testing.T) {
 
 	legMsg := recvDirectMsg(t, vps.send, METHOD_DIRECT_PUNCH)
 	legA := decodeDirectMsg[DirectPunch](t, legMsg)
-	if legMsg.ID != 0 || !legA.Relay || legA.Email != a.Email || len(legA.PeerAddrs) != 1 {
+	if legMsg.ID != 0 || !legA.Relay || legA.Email != a.Email || legA.VPSEmail != "" || len(legA.PeerAddrs) != 1 {
 		t.Fatalf("the VPS should learn A's leg (with its candidates) right then, got %+v", legA)
 	}
 
 	punchMsg := recvDirectMsg(t, c.send, METHOD_DIRECT_PUNCH)
 	punchC := decodeDirectMsg[DirectPunch](t, punchMsg)
-	if punchMsg.ID == 0 || punchC.Email != a.Email || !punchC.Relay || len(punchC.PeerAddrs) != 1 || punchC.PeerAddrs[0].Addr != e[0].Addr {
+	if punchMsg.ID == 0 || punchC.Email != a.Email || punchC.VPSEmail != vps.Email || !punchC.Relay || len(punchC.PeerAddrs) != 1 || punchC.PeerAddrs[0].Addr != e[0].Addr {
 		t.Fatalf("C should be asked to punch toward E, got %+v", punchC)
 	}
 

@@ -146,6 +146,11 @@ func Open(filter string, layer int, priority int16, flags uint64) (*Handle, erro
 		uintptr(flags),
 	)
 	if r1 == invalidHandle {
+		if code, ok := e.(syscall.Errno); ok {
+			// Keep the numeric error at the start so a caller can distinguish
+			// localized driver failures without relaying untrusted log text.
+			return nil, fmt.Errorf("WinDivertOpen: win32=%d: %s (%w)", uint32(code), openHint(e), e)
+		}
 		return nil, fmt.Errorf("WinDivertOpen: %s (%w)", openHint(e), e)
 	}
 	return &Handle{h: r1}, nil

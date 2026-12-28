@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -25,6 +26,9 @@ import (
 
 // wsClientConn 订阅方单条 server 连接的私有状态。一个进程可同时订阅多台 server,
 // 每台各自一份, 替代原来假设"只连一台"的包级全局单例(ClientHub/LocalBridge/tempDelay)。
+// warnClientPassDeprecatedOnce 订阅端 pass 鉴权弃用提示, 每个进程只打一次。
+var warnClientPassDeprecatedOnce sync.Once
+
 type wsClientConn struct {
 	cfg       conf.WsClient
 	liveIndex int // 在 conf.RouterConfig().Websocket.ClientList() 里的下标, 用于热加载重新取值, 见 liveAuthCfg
@@ -242,6 +246,13 @@ func (w *wsClientConn) connect(interrupt chan os.Signal) {
 	defer c.Close()
 
 	ch := newClientHandler(c)
+	// pass 鉴权已弃用(2026-12 起): 走 md5 token 方案, 明文 ws 上可被嗅探/重放。
+	// 只提醒不拦截(新订阅端要能连旧服务端), 建议迁到 -genkey 密钥鉴权。
+	if live.Pass != "" && live.Key == "" {
+		warnClientPassDeprecatedOnce.Do(func() {
+			w.logf("warning: account %s authenticates with pass (DEPRECATED: md5 token over plaintext ws, replayable within the auth time window); prefer key auth from `anyproxy -genkey`: set client.key to the private key and users[].key on the server to the public key", live.User)
+		})
+	}
 	err = ch.auth(live.User, live.Pass, live.Key, live.Email, w.direct != nil, w.cfg.Receive.Dir != "")
 	if err != nil {
 		w.logf("auth: %v", err)

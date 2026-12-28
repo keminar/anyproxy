@@ -48,6 +48,8 @@ func relayAuthMAC(uuid string, nonce []byte, binding string) []byte {
 	return m.Sum(nil)
 }
 
+var errUUIDProofMismatch = errors.New("uuid challenge failed (wrong uuid, tampering, or relay-layer replay)")
+
 // Return the credential from the exact local snapshot verified by the proof.
 func verifyPeerCredential(stream *quic.Stream, recv conf.ClientReceive, email, binding string) (string, error) {
 	uuid, ok := recv.Lookup(email)
@@ -74,7 +76,7 @@ func verifyPeerCredential(stream *quic.Stream, recv conf.ClientReceive, email, b
 	_ = stream.SetReadDeadline(time.Time{})
 	want := relayAuthMAC(uuid, nonce, binding)
 	if !hmac.Equal(want, resp.MAC) {
-		return "", errors.New("uuid challenge failed (wrong uuid, tampering, or relay-layer replay)")
+		return "", fmt.Errorf("%w for sender %q", errUUIDProofMismatch, email)
 	}
 	return uuid, nil
 }

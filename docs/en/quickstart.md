@@ -43,7 +43,7 @@ sudo -u anyproxy ./anyproxy
 ./anyproxy -h
 ```
 
-> Reads `conf/router.yaml` by default (`-c` for another file); default listen port `:3000`, same port auto-detects HTTP / SOCKS5 / raw TCP, clients pick as needed (see [usage.md](usage.md)).
+> Reads `conf/router.yaml` by default (`-c` for another file); default listen port `127.0.0.1:3000` (loopback only; for LAN/public access configure `listen` explicitly together with `allowIP`), same port auto-detects HTTP / SOCKS5 / raw TCP, clients pick as needed (see [usage.md](usage.md)).
 
 ## Graceful restart
 

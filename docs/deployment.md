@@ -53,6 +53,12 @@ kill -HUP <pid>
 
 ## Linux iptables 全局代理
 
+Linux 代理入口信任回环来源，以及来源 IP 精确等于当前本机接口地址的连接。因此
+`OUTPUT REDIRECT` 保留本机网卡源 IP 时也无需额外配置 `allowIP`。该豁免同样适用于
+本机显式 HTTP/SOCKS 代理连接，不放行同网段的其它主机；接口枚举失败时仍按白名单判断。
+来源取自实际 TCP 连接，接口地址按连接检查，不缓存已移除的地址。目的地 deny 和路由规则
+仍生效，下面排除 anyproxy 用户的防环规则仍是必需的。Windows/macOS 的入口行为不变。
+
 ```bash
 # 新建不可登录用户，用它启动 anyproxy，避免自身流量再被转发成环路
 sudo useradd -M -s /sbin/nologin anyproxy
@@ -80,7 +86,9 @@ sudo iptables -t nat -D OUTPUT 2           # 删 OUTPUT 第 2 条
 ```bash
 docker build -t anyproxy:latest .
 docker run anyproxy:latest
-docker run -p 3000:3000 anyproxy:latest -p '127.0.0.1:3001'
+# 容器内默认只绑 127.0.0.1, -p 发布端口前必须用 -l 显式绑 0.0.0.0,
+# 并配好 allowIP(见下), 否则等于对外开一个无鉴权代理
+docker run -p 3000:3000 anyproxy:latest -l 0.0.0.0:3000 -p '127.0.0.1:3001'
 ```
 
 ## Windows 注意事项
